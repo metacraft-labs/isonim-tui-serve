@@ -103,6 +103,10 @@
 ##     itself compiled with a checkout-local nimcache, which the
 ##     ``buildNimUnittest`` edge satisfies by placing it under ``build/``.
 ##     No OS gate; unpooled.
+##   * ``test_no_legacy_isonim_apis`` — the retired-API gate. It reads the
+##     checkout's own sources and Markdown at run time (declared on its
+##     execute edge as ``runtimeInputs``), opens no socket and starts no
+##     child. No OS gate; unpooled.
 ##   * ``echo_packet_app.nim`` — a runnable FIXTURE (``import isonim_tui_serve``,
 ##     a ``proc main()`` stdin/stdout echo child), NOT a ``suite`` test. It
 ##     is compiled on demand by ``test_serve_packet_bridge`` at run time
@@ -116,7 +120,7 @@
 ##
 ## No test file in this repo is host-EXCLUSIVE to a non-Linux OS: every one
 ## either has no OS gate or an in-``test`` ``when defined(windows): skip()
-## else: <real body>``, so all seven suites are in the Linux graph and there
+## else: <real body>``, so every suite listed is in the Linux graph and there
 ## are no ``when defined(...)`` extraction gates needed on this host.
 ##
 ## **Subprocess serialization.** ``test_serve_packet_bridge`` forks a real
@@ -159,6 +163,9 @@ type
     source: string
     binary: string
     pool: string
+    runtimeInputs: seq[string]
+      ## Checkout paths the test reads at RUN time, declared on its
+      ## execute edge (empty for a test that reads only its binary).
 
 const bridgePool = "isonim_tui_serve.bridge-serial"
 
@@ -191,6 +198,13 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   # checkout-local nimcache. No OS gate. Run in parallel.
   ServeTestSpec(source: "tests/test_nimcache_is_worktree_local.nim",
     binary: "build/test-bin/test_nimcache_is_worktree_local", pool: ""),
+  # The retired-API gate: reads the checkout's sources and Markdown at run
+  # time (no socket, no child). No OS gate. Run in parallel.
+  ServeTestSpec(source: "tests/test_no_legacy_isonim_apis.nim",
+    binary: "build/test-bin/test_no_legacy_isonim_apis", pool: "",
+    runtimeInputs: @["src", "tests", "static", "scripts", "README.md",
+                     "AGENTS.md", "config.nims", "isonim_tui_serve.nimble",
+                     "repro.nim"]),
 ]
 
 package isonim_tui_serve:
@@ -232,6 +246,7 @@ package isonim_tui_serve:
     discard serialPool
 
     proc emitTestPair(source, binary, pool: string;
+                      runtimeInputs: seq[string];
                       buildActions, executeActions: var seq[BuildActionDef]) =
       var lastSlash = -1
       for i in 0 ..< binary.len:
@@ -256,16 +271,18 @@ package isonim_tui_serve:
         if pool.len > 0:
           edge.testBinary.run(
             actionId = "isonim_tui_serve.test_execute." & stem,
+            extraInputs = runtimeInputs,
             pool = pool,
             registerImplicitName = false)
         else:
           edge.testBinary.run(
             actionId = "isonim_tui_serve.test_execute." & stem,
+            extraInputs = runtimeInputs,
             registerImplicitName = false)
       executeActions.add(executeEdge)
 
     for spec in serveTestSpecs:
-      emitTestPair(spec.source, spec.binary, spec.pool,
+      emitTestPair(spec.source, spec.binary, spec.pool, spec.runtimeInputs,
         testBuildActions, testExecuteActions)
 
     discard collect("test", testExecuteActions)
