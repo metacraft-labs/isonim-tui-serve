@@ -96,6 +96,12 @@
 ##     everywhere and runs for real on POSIX, and it shares the bridge
 ##     test's capacity-1 pool because it too forks children and binds
 ##     sockets.
+##   * ``test_serve_binds_loopback_by_default`` — the bind policy: the
+##     loopback default read back from the bound socket, the refusal of a
+##     non-loopback address without an authentication check, the check
+##     gating plain and upgrade requests, and the CLI (compiled from ``src``
+##     at run time). ``when defined(windows): skip()`` per socket test, like
+##     the bridge suites, and in the same capacity-1 pool.
 ##   * ``test_nimcache_is_worktree_local`` — the worktree-local nimcache
 ##     contract of the repo-root ``config.nims``. It probes the real
 ##     compiler with ``nim dump`` (config evaluation only: no compile, no
@@ -192,6 +198,16 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   # socket, so it shares the bridge test's capacity-1 pool.
   ServeTestSpec(source: "tests/test_serve_bridge_child_io.nim",
     binary: "build/test-bin/test_serve_bridge_child_io", pool: bridgePool),
+  # Where the server listens and who may talk to it: the loopback default
+  # read back from the bound socket, the refusal of a non-loopback address
+  # without an authentication check, and that check gating plain and
+  # upgrade requests. Binds real sockets, starts a real child, and compiles
+  # and runs the CLI from ``src`` (``nim`` at run time, like the fixture
+  # above), so it shares the bridge pool and declares ``src`` as a run-time
+  # input.
+  ServeTestSpec(source: "tests/test_serve_binds_loopback_by_default.nim",
+    binary: "build/test-bin/test_serve_binds_loopback_by_default",
+    pool: bridgePool, runtimeInputs: @["src"]),
   # The worktree-local nimcache contract (``config.nims``): probes the real
   # compiler with ``nim dump`` (config evaluation only, no compile, no
   # socket), and checks that this binary was itself compiled with a

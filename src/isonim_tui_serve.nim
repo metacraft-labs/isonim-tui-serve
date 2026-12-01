@@ -23,7 +23,8 @@
 ## listening socket and a child process handle.
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, base64,
-            httpcore, os, oserrors, osproc, posix, strutils]
+            httpcore, importutils, nativesockets, net, os, oserrors, osproc,
+            posix, strutils]
 import std/sha1 as sha1Mod
 
 import ./isonim_tui_serve/packet
@@ -36,6 +37,12 @@ const
   WebSocketGuid* = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     ## Magic GUID required by RFC 6455 §1.3 to compute the handshake
     ## accept-key.
+
+  DefaultAddress* = "127.0.0.1"
+    ## The interface `ServeConfig.address` names when the caller leaves it
+    ## unset: loopback only. Listening on any other interface is an explicit
+    ## choice, and `listen` accepts it only together with a
+    ## `ServeConfig.authCheck`.
 
   ChildReapTimeoutMs* = 3000
     ## How long `bridgeOnce` waits for a terminated child before killing it.
@@ -52,6 +59,19 @@ type
     ## Launches the hosted app. Returns a Process whose stdin/stdout
     ## carry the packet stream. The server takes ownership and ships
     ## bytes between it and the websocket peer.
+
+  AuthCheck* = proc (req: Request): bool {.closure, gcsafe.}
+    ## Decides whether one incoming HTTP request may be served. Called for
+    ## every request, the WebSocket upgrade included, before anything else
+    ## looks at it; `false` answers `403 Forbidden`, so a rejected upgrade is
+    ## never switched to WebSocket and starts no hosted app. This library
+    ## implements no check of its own: the deployment that embeds the server
+    ## supplies whichever one it needs.
+
+  NonLoopbackBindError* = object of CatchableError
+    ## Raised by `listen` (and so by `serve`) when `ServeConfig.address` is
+    ## not a loopback address and no `ServeConfig.authCheck` is configured.
+    ## Raised before any socket is created.
 
   StaticFile* = object
     ## One file of an IN-MEMORY static bundle, served without touching the
@@ -73,11 +93,22 @@ type
       ## `Port(0)` asks the kernel for an ephemeral port. The bound port is
       ## then readable from `boundPort` AFTER `listen`, which is the only way
       ## a caller can report it — `cfg.port` still says 0.
-    address*: string
-      ## The interface to bind. `""` is every interface (the historic
-      ## behaviour); `"127.0.0.1"` is loopback only. Carried in the config
-      ## rather than passed to `serve` so that `listen` / `boundPort` /
-      ## `acceptLoop` and the one-call `serve` cannot disagree about it.
+    address*: string = DefaultAddress
+      ## The interface to bind: loopback (`DefaultAddress`) unless the caller
+      ## sets it. Any address `isLoopbackAddress` rejects (`""` and
+      ## `"0.0.0.0"` mean every IPv4 interface, `"::"` every IPv6 one)
+      ## requires `authCheck`; without one `listen` raises
+      ## `NonLoopbackBindError`. An IPv6 literal is bound as IPv6. The
+      ## default applies to object construction and `default(T)`; a bare
+      ## `var cfg: T` is zero-initialised to `""` and is therefore refused,
+      ## never bound to every interface. Carried in
+      ## the config rather than passed to `serve` so that `listen` /
+      ## `boundPort` / `acceptLoop` and the one-call `serve` cannot disagree
+      ## about it.
+    authCheck*: AuthCheck
+      ## The place where a deployment plugs in its own authentication check;
+      ## see `AuthCheck`. `nil` (the default) admits every request, which is
+      ## accepted only on a loopback address.
     staticDir*: string
     staticFiles*: seq[StaticFile]
       ## Consulted BEFORE `staticDir`. Empty by default, so a caller that only
@@ -352,6 +383,12 @@ proc handleWebSocketUpgrade(req: Request; cfg: ServeConfig) {.async.} =
   await bridgeOnce(req.client, child)
 
 proc handler(req: Request; cfg: ServeConfig) {.async.} =
+  # The authentication check comes first, ahead of the upgrade branch: a
+  # rejected WebSocket upgrade gets a plain HTTP 403 and never reaches the
+  # `101 Switching Protocols` reply or `launchApp`.
+  if cfg.authCheck != nil and not cfg.authCheck(req):
+    await req.respond(Http403, "forbidden")
+    return
   let upgrade = readHeader(req.headers, "Upgrade")
   if upgrade.toLowerAscii == "websocket":
     await handleWebSocketUpgrade(req, cfg)
@@ -361,6 +398,44 @@ proc handler(req: Request; cfg: ServeConfig) {.async.} =
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
+
+proc isLoopbackAddress*(address: string): bool =
+  ## Whether `address` names only the loopback interface: an IPv4 address in
+  ## 127.0.0.0/8, the IPv6 address `::1`, or the name `localhost`. `""` (every
+  ## interface), `0.0.0.0`, `::`, every other address and every other host
+  ## name are not: a name other than `localhost` may resolve anywhere.
+  if cmpIgnoreCase(address, "localhost") == 0:
+    return true
+  if not isIpAddress(address):
+    return false
+  let ip = parseIpAddress(address)
+  case ip.family
+  of IpAddressFamily.IPv4:
+    result = ip.address_v4[0] == 127'u8
+  of IpAddressFamily.IPv6:
+    result = ip == parseIpAddress("::1")
+
+proc bindDomain(address: string): Domain =
+  ## `asynchttpserver.listen` binds IPv4 unless told otherwise, so an IPv6
+  ## literal such as `::1` needs `AF_INET6` to be bindable at all.
+  if isIpAddress(address) and
+     parseIpAddress(address).family == IpAddressFamily.IPv6:
+    AF_INET6
+  else:
+    AF_INET
+
+proc describeAddress(address: string): string =
+  if address.len == 0: "every interface (\"\")" else: address
+
+proc requireBindAllowed*(cfg: ServeConfig) =
+  ## Raise `NonLoopbackBindError` unless `cfg` may be listened on: the
+  ## address is loopback, or an `authCheck` is configured. `listen` calls
+  ## it before creating the socket; a CLI can call it to fail early.
+  if not isLoopbackAddress(cfg.address) and cfg.authCheck == nil:
+    raise newException(NonLoopbackBindError,
+      "refusing to listen on " & describeAddress(cfg.address) &
+      ": listening on a non-loopback address requires an authentication " &
+      "check (ServeConfig.authCheck)")
 
 proc newServer*(cfg: ServeConfig): Server =
   Server(cfg: cfg, httpServer: newAsyncHttpServer(), listening: false)
@@ -378,9 +453,13 @@ proc listen*(s: Server) =
   ## Idempotent: a second call is a no-op rather than a second socket, because
   ## the port a caller already reported must not silently become a different
   ## one.
+  ##
+  ## Raises `NonLoopbackBindError`, before any socket exists, when
+  ## `cfg.address` is not loopback and `cfg.authCheck` is nil.
   if s.listening:
     return
-  s.httpServer.listen(s.cfg.port, s.cfg.address)
+  requireBindAllowed(s.cfg)
+  s.httpServer.listen(s.cfg.port, s.cfg.address, bindDomain(s.cfg.address))
   s.listening = true
 
 proc boundPort*(s: Server): Port =
@@ -389,6 +468,18 @@ proc boundPort*(s: Server): Port =
   ## socket does not exist and `getPort` would fault, so this reports the
   ## configured port instead of crashing.
   if not s.listening: s.cfg.port else: s.httpServer.getPort()
+
+proc boundAddress*(s: Server): string =
+  ## The address the listening socket is actually bound to, read back from
+  ## the socket (`getsockname`), so it reports what the kernel did rather
+  ## than what the config asked for. Before `listen` it reports
+  ## `cfg.address`.
+  if not s.listening:
+    return s.cfg.address
+  # `asynchttpserver` keeps its socket private and offers only `getPort`;
+  # `privateAccess` reads the same socket that `getPort` reads.
+  privateAccess(AsyncHttpServer)
+  result = getLocalAddr(s.httpServer.socket)[0]
 
 proc acceptLoop*(s: Server) {.async.} =
   ## Accept forever. `listen` must have been called.
@@ -416,9 +507,22 @@ proc port*(s: Server): Port = s.cfg.port
 # ---------------------------------------------------------------------------
 
 when isMainModule:
+  const Usage = """
+Usage: isonim_tui_serve --app <command> [options]
+
+  --app <command>    the TUI app to host, started once per connection
+  --port <n>         port to listen on (default 8765; 0 lets the kernel pick)
+  --address <ip>     interface to listen on (default 127.0.0.1). Loopback by
+                     default; listening on other interfaces requires an
+                     authentication check, which only a program embedding
+                     the server can configure (ServeConfig.authCheck), so
+                     this command refuses any non-loopback address.
+  --static <dir>     directory of static files to serve (default static)
+  --help             show this help
+"""
   proc main() =
     var port = 8765
-    var address = ""
+    var address = DefaultAddress
     var staticDir = "static"
     var appCmd = ""
     var i = 1
@@ -437,6 +541,9 @@ when isMainModule:
       of "--app":
         inc i
         appCmd = paramStr(i)
+      of "--help", "-h":
+        stdout.write(Usage)
+        quit(0)
       else:
         quit("unknown arg: " & arg, 1)
       inc i
@@ -461,11 +568,19 @@ when isMainModule:
     let s = newServer(cfg)
     # LISTEN, THEN REPORT, THEN ACCEPT. `--port 0` asks the kernel to choose
     # and the answer only exists after the bind, so the line below prints the
-    # port that was actually taken rather than the one that was asked for.
-    s.listen()
-    echo "isonim-tui-serve listening on http://",
-         (if address.len == 0: "0.0.0.0" else: address),
-         ":", int(s.boundPort())
+    # address and port that were actually taken rather than the ones that
+    # were asked for.
+    try:
+      s.listen()
+    except NonLoopbackBindError as e:
+      # The command line has no way to configure `authCheck`, so a
+      # non-loopback `--address` always ends here.
+      quit("isonim-tui-serve: " & e.msg &
+           "; the command line cannot configure one", 1)
+    let bound = s.boundAddress()
+    let host = if ':' in bound: "[" & bound & "]" else: bound
+    echo "isonim-tui-serve listening on http://", host, ":",
+         int(s.boundPort())
     flushFile(stdout)
     waitFor s.acceptLoop()
   main()

@@ -120,6 +120,9 @@ tests/
                                      # real subprocess
   test_serve_bridge_child_io.nim      # stream integrity, stderr drain,
                                      # reaping, bind(0)
+  test_serve_binds_loopback_by_default.nim
+                                     # loopback default, non-loopback
+                                     # refusal, authCheck, CLI
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip (no I/O)
   test_serve_element_tree_roundtrip.nim
@@ -147,20 +150,25 @@ nim c -d:release -o:isonim-tui-serve src/isonim_tui_serve.nim
 # 2. Start the bridge against an isonim-tui app that uses WebDriver.
 ./isonim-tui-serve --port 8765 --static static --app "./my-app"
 
-# 3. Open http://localhost:8765/ in a browser.
+# 3. Open http://127.0.0.1:8765/ in a browser.
 ```
 
-`--address <ip>` binds one interface instead of all of them, and
-`--port 0` asks the kernel for an ephemeral port — the line the CLI
-prints then carries the port that was actually bound, flushed before
-the first accept, so a supervisor or a test never has to guess one.
+The server listens on loopback (`127.0.0.1`) by default. `--address <ip>`
+names another interface, but listening on a non-loopback address requires
+an authentication check, which only a program embedding the server can
+configure (`ServeConfig.authCheck`, below); the CLI therefore refuses any
+non-loopback `--address` and exits non-zero. `--port 0` asks the kernel
+for an ephemeral port — the line the CLI prints then carries the address
+and port that were actually bound, flushed before the first accept, so a
+supervisor or a test never has to guess one.
 
 ## Embedding the server
 
 ```nim
 let server = newServer(ServeConfig(
   port: Port(0),                 # the kernel chooses
-  address: "127.0.0.1",          # "" for every interface
+  # address defaults to "127.0.0.1" (loopback). Any other address
+  # needs `authCheck`, or `listen` raises NonLoopbackBindError.
   staticDir: "",                 # optional when staticFiles is set
   staticFiles: @[StaticFile(path: "/index.html",
                             mime: "text/html; charset=utf-8",
@@ -170,6 +178,13 @@ server.listen()                  # bind, do not accept yet
 echo "listening on port ", int(server.boundPort())
 waitFor server.acceptLoop()      # `serve()` is these three in a row
 ```
+
+`authCheck` is where a deployment plugs in its own authentication check:
+a `proc (req: Request): bool` called for every HTTP request, the WebSocket
+upgrade included, before anything else handles it. `false` answers
+`403 Forbidden` and the hosted app is not started. The library ships no
+check of its own. Loopback by default; listening on other interfaces
+requires an authentication check.
 
 `staticFiles` is consulted before `staticDir`, so an embedded page
 cannot be shadowed by a same-named file in the working directory.

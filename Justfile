@@ -13,7 +13,7 @@ nim-flags := "--styleCheck:usages --styleCheck:error"
 # iterate it, and CI calls nothing else. The two round-trip suites below
 # had been absent since they were written, so no gate had ever executed
 # them; keep this list and `tests/` in step whenever a suite is added.
-tests := "tests/test_serve_packet_framing.nim tests/test_serve_wsframe_round_trip.nim tests/test_serve_element_tree_roundtrip.nim tests/test_serve_select_story_roundtrip.nim tests/test_serve_caps_declaration.nim tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim tests/test_nimcache_is_worktree_local.nim tests/test_no_legacy_isonim_apis.nim"
+tests := "tests/test_serve_packet_framing.nim tests/test_serve_wsframe_round_trip.nim tests/test_serve_element_tree_roundtrip.nim tests/test_serve_select_story_roundtrip.nim tests/test_serve_caps_declaration.nim tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim tests/test_serve_binds_loopback_by_default.nim tests/test_nimcache_is_worktree_local.nim tests/test_no_legacy_isonim_apis.nim"
 
 build:
     @mkdir -p test-logs
@@ -45,7 +45,8 @@ test-unit:
 
 test-integration:
     @mkdir -p test-logs
-    @for t in tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim; do \
+    @for t in tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim \
+              tests/test_serve_binds_loopback_by_default.nim; do \
       echo "[integration] $t"; \
       nim c {{nim-flags}} {{src-paths}} --mm:orc -d:release --threads:on \
           -r $t 2>&1 | tee -a test-logs/test-integration.log; \
