@@ -70,3 +70,14 @@ block worktreeLocalNimcache:
   if rel.len > 0:
     cacheDir.add("/" & rel)
   switch("nimcache", cacheDir & "/" & project & suffix)
+
+## The style gate: `--styleCheck:usages --styleCheck:error` on every compile in
+## this checkout.  The Justfile has always passed it on each `nim c` and
+## `nim check` (`nim-flags`); the Reprobuild graph's typed `nim c` calls have no
+## flag for it, so it lives here, where both paths read it.  An identifier used
+## with a spelling other than its declaration's (`foobar` for `fooBar`) is then
+## a compile error in `just build`, `just test` and `just lint` alike.
+## `--hints:off` (which the graph's test compiles pass) does not silence it:
+## the gate reports an error, not a hint.
+switch("styleCheck", "usages")
+switch("styleCheck", "error")

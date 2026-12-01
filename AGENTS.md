@@ -70,12 +70,20 @@ parity without booting a browser.
 ## Commands
 
 ```sh
-just build           # compile every test as a smoke check
-just test            # run the integration suite (Nim only)
+just build           # repro build: server, fixture, suites (release + debug)
+just test            # repro test: every suite, release and debug (Nim)
 just test-e2e        # run the Playwright browser suite (separate target)
-just lint            # nim check + nixfmt --check
+just lint            # nim check + nixfmt --check + markdownlint
 just format          # nimpretty + nixfmt
 ```
+
+`just build` and `just test` run the Reprobuild graph in `repro.nim`, which
+takes a RunQuota lease for each action. The recipes that still call `nim`,
+`npm` or `npx` directly (`_matrix` and the `test-*` matrix recipes,
+`lint-nim`, `e2e-binaries`, `e2e-deps`, `test-e2e`) put the `{{rq}}` prefix
+from `runquota.just` in front of each heavy command; it is empty where
+RunQuota is not installed. `just test-runquota-bridge` checks that every one
+of them really takes a lease.
 
 ### Running the Playwright e2e suite locally
 
@@ -83,9 +91,8 @@ The browser test lives under `tests/e2e/`. It needs Node 20+ and a
 working Chromium. One-time bootstrap:
 
 ```sh
-cd tests/e2e
-npm install
-npx playwright install chromium    # ~280 MiB into ~/.cache/ms-playwright
+just e2e-deps   # npm install (+ npx playwright install chromium outside the
+                # Linux dev shell: ~280 MiB into ~/.cache/ms-playwright)
 ```
 
 Then:

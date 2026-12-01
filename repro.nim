@@ -44,25 +44,36 @@
 ##   materialise the runnable closure (each execute edge transitively
 ##   depends on its build edge).
 ##
-## **Module search path + compile flags.** isonim-tui-serve ships no
-## ``config.nims`` / ``nim.cfg``; its ``Justfile`` supplies
+## **Module search path + compile flags.** The ``Justfile`` supplies
 ## ``--path:src --path:tests`` on every ``nim c``. ``--path:src`` is
 ## load-bearing (``import isonim_tui_serve``); ``--path:tests`` is carried
 ## too (harmless — no test imports another test module, but it mirrors the
 ## repo's own invocation), so each BUILD edge passes
 ## ``paths = @["src", "tests"]``. ``src`` is added to ``extraInputs`` so the
-## whole module tree is a declared input of every compile.
+## whole module tree is a declared input of every compile. The
+## ``--styleCheck:usages --styleCheck:error`` gate is not a flag of the typed
+## ``nim c`` calls; the repo-root ``config.nims`` switches it on for every
+## compile in the checkout, so every edge here enforces it exactly as the
+## ``Justfile``'s ``nim-flags`` do.
 ##
-## Each BUILD edge reproduces the repo's DEFAULT matrix point —
-## ``just test`` → ``test-orc`` → ``_matrix orc release on`` →
-## ``nim c … --mm:orc -d:release --threads:on``: ``--mm:orc`` via ``mm:``,
-## ``-d:release`` via ``defines:``, and ``--threads:on`` via the wrapper's
-## default ``threadsOn`` (this repo's async server + subprocess bridge use
-## ``asyncdispatch``, so ``--threads:on`` is meaningful). The
-## ``--styleCheck:usages --styleCheck:error`` switches from ``nim-flags``
-## are style toggles that don't change the produced binary and aren't part
-## of the typed ``nim c`` surface, so they're omitted — the corpus compiles
-## + runs identically.
+## **This graph is what ``just build`` and ``just test`` run** (they are
+## ``repro build`` and ``repro test``), so it carries every leg the direct
+## recipes ran, and must keep doing so:
+##
+## * ``just test`` was ``test-orc``: ``_matrix orc release on`` and
+##   ``_matrix orc debug on`` over the ``Justfile``'s ``tests`` list. Each
+##   suite therefore has TWO build/execute pairs here: the release point
+##   (``--mm:orc -d:release --threads:on``, binary ``build/test-bin/<stem>``)
+##   and the debug point (``--mm:orc -d:debug --threads:on``, binary
+##   ``build/test-bin/<stem>_debug``, its own nimcache). ``--threads:on`` is
+##   the wrapper's default ``threadsOn``.
+## * ``just build`` compiled the server (``test-logs/isonim_tui_serve``),
+##   every suite at the release point, and the ``echo_packet_app`` fixture
+##   (``tests/echo_packet_app``). The server and fixture are ``nim.c`` edges
+##   with those same outputs, because the Playwright suite spawns both from
+##   those paths; a bare ``repro build`` builds them along with both profiles
+##   of every suite (it leaves out only the ``test`` collection's execute
+##   edges). They are also collected as ``e2e-binaries``.
 ##
 ## **Per-test platform gating.** Enumerating EVERY ``tests/*.nim`` and
 ## re-deriving each file's guards from its imports. ``serveTestSpecs``
@@ -70,7 +81,7 @@
 ## missing here is one ``repro test`` never runs. (That list once omitted
 ## the two RS-M13 round-trip suites, which were included here; this list
 ## in turn omitted ``test_nimcache_is_worktree_local`` from the day it was
-## added to the ``Justfile``.)
+## added to the ``Justfile``, and ``test_serve_caps_declaration`` likewise.)
 ##
 ##   * ``test_serve_packet_framing`` / ``test_serve_wsframe_round_trip`` /
 ##     ``test_serve_element_tree_roundtrip`` / ``test_serve_select_story_roundtrip``
@@ -113,16 +124,23 @@
 ##     checkout's own sources and Markdown at run time (declared on its
 ##     execute edge as ``runtimeInputs``), opens no socket and starts no
 ##     child. No OS gate; unpooled.
+##   * ``test_serve_caps_declaration`` — the client's capability declaration:
+##     the ``caps|`` codec, and the declaration delivered through the real
+##     bridge to the ``echo_packet_app`` fixture on every connection. It
+##     binds sockets and starts the fixture (compiling it from ``src`` and
+##     ``tests/echo_packet_app.nim`` at run time when they are newer), so it
+##     is in the bridge pool and declares those as run-time inputs.
 ##   * ``echo_packet_app.nim`` — a runnable FIXTURE (``import isonim_tui_serve``,
 ##     a ``proc main()`` stdin/stdout echo child), NOT a ``suite`` test. It
-##     is compiled on demand by ``test_serve_packet_bridge`` at run time
+##     is compiled on demand by the bridge suites at run time
 ##     (``nim c … -o:tests/echo_packet_app``) and is never listed in the
-##     repo's ``tests`` set. It therefore gets NO edge here — only a
-##     transitive runtime input of the bridge tests. Both bridge suites
-##     rebuild it when ``echo_packet_app.nim`` is NEWER than the binary,
-##     not merely when the binary is absent: it is gitignored build output
-##     that survives a branch switch, so an absence check would silently
-##     test a stale child.
+##     repo's ``tests`` set, so it has no execute edge. It does have a
+##     ``nim.c`` BUILD edge, outside the ``test`` collection, because
+##     ``just build`` has always compiled it for the Playwright suite. The
+##     bridge suites rebuild it when ``echo_packet_app.nim`` is NEWER than
+##     the binary, not merely when the binary is absent: it is gitignored
+##     build output that survives a branch switch, so an absence check would
+##     silently test a stale child.
 ##
 ## No test file in this repo is host-EXCLUSIVE to a non-Linux OS: every one
 ## either has no OS gate or an in-``test`` ``when defined(windows): skip()
@@ -185,6 +203,14 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
     binary: "build/test-bin/test_serve_element_tree_roundtrip", pool: ""),
   ServeTestSpec(source: "tests/test_serve_select_story_roundtrip.nim",
     binary: "build/test-bin/test_serve_select_story_roundtrip", pool: ""),
+  # The ``caps|`` declaration: the codec, then the declaration delivered
+  # through the real bridge to the fixture on every connection. Binds
+  # sockets and starts the fixture (rebuilding it from ``src`` and its own
+  # source when they are newer), so it is in the bridge pool and declares
+  # what that rebuild reads.
+  ServeTestSpec(source: "tests/test_serve_caps_declaration.nim",
+    binary: "build/test-bin/test_serve_caps_declaration", pool: bridgePool,
+    runtimeInputs: @["src", "tests/echo_packet_app.nim"]),
   # End-to-end bridge integration — spawns a real subprocess + async
   # server on an ephemeral port. Serialized through a capacity-1 pool so
   # its fork+exec + socket timing runs with headroom (no check weakened).
@@ -245,36 +271,44 @@ package isonim_tui_serve:
 
   build:
     # Two-edge test template (Package-Model.md §"The test template"): one
-    # compile BUILD edge + one EXECUTE edge per runnable test file. BUILD
-    # halves collect into ``test-builds`` (compile verification); EXECUTE
-    # halves collect into ``test`` so ``repro test`` / ``repro build test``
-    # materialise the runnable closure.
+    # compile BUILD edge + one EXECUTE edge per runnable test file and per
+    # profile. BUILD halves collect into ``test-builds`` (compile
+    # verification); EXECUTE halves collect into ``test`` so ``repro test`` /
+    # ``repro build test`` materialise the runnable closure.
     #
-    # ``paths = @["src", "tests"]`` supplies ``--path:src --path:tests``
-    # (isonim-tui-serve has no ``config.nims``; the ``Justfile`` bakes both
-    # in). ``src`` is an ``extraInput`` so the whole module tree is a
-    # declared input of every compile.
+    # ``paths = @["src", "tests"]`` supplies ``--path:src --path:tests`` (the
+    # ``Justfile`` bakes both in). ``src`` is an ``extraInput`` so the whole
+    # module tree is a declared input of every compile.
     var testBuildActions: seq[BuildActionDef] = @[]
     var testExecuteActions: seq[BuildActionDef] = @[]
 
-    # Capacity-1 pool serialising the subprocess/socket bridge test.
+    # Capacity-1 pool serialising the subprocess/socket bridge suites, in
+    # both profiles: a debug and a release run of the same suite would race
+    # for the fixture binary they both rebuild on demand.
     let serialPool = buildPool(bridgePool, 1'u32)
     discard serialPool
 
-    proc emitTestPair(source, binary, pool: string;
+    proc emitTestPair(source, binary, pool, profile: string;
                       runtimeInputs: seq[string];
                       buildActions, executeActions: var seq[BuildActionDef]) =
+      ## ``profile`` is the ``-d:`` the ``Justfile``'s ``_matrix`` passes:
+      ## ``release`` keeps ``binary`` as given, ``debug`` appends ``_debug``
+      ## so the two binaries, their nimcaches (keyed on the binary's stem)
+      ## and their action ids never collide.
+      let profiledBinary =
+        if profile == "release": binary
+        else: binary & "_" & profile
       var lastSlash = -1
-      for i in 0 ..< binary.len:
-        if binary[i] == '/' or binary[i] == '\\':
+      for i in 0 ..< profiledBinary.len:
+        if profiledBinary[i] == '/' or profiledBinary[i] == '\\':
           lastSlash = i
       let stem =
-        if lastSlash >= 0: binary[lastSlash + 1 .. ^1]
-        else: binary
+        if lastSlash >= 0: profiledBinary[lastSlash + 1 .. ^1]
+        else: profiledBinary
       let edge = buildNimUnittest.build(
         source = source,
-        binary = binary,
-        defines = @["release"],
+        binary = profiledBinary,
+        defines = @[profile],
         paths = @["src", "tests"],
         mm = "orc",
         extraInputs = @["src"],
@@ -297,9 +331,41 @@ package isonim_tui_serve:
             registerImplicitName = false)
       executeActions.add(executeEdge)
 
-    for spec in serveTestSpecs:
-      emitTestPair(spec.source, spec.binary, spec.pool, spec.runtimeInputs,
-        testBuildActions, testExecuteActions)
+    # ``just test`` ran ``_matrix orc release on`` and then
+    # ``_matrix orc debug on``: both profiles, every suite.
+    for profile in ["release", "debug"]:
+      for spec in serveTestSpecs:
+        emitTestPair(spec.source, spec.binary, spec.pool, profile,
+          spec.runtimeInputs, testBuildActions, testExecuteActions)
+
+    # The two binaries ``just build`` has always produced besides the
+    # suites, at the paths the Playwright suite spawns them from
+    # (``tests/e2e/browser_e2e.spec.ts``): the server, and the hosted-app
+    # fixture next to its source. Same flags as the ``Justfile``'s
+    # ``nim c {{nim-flags}} {{src-paths}} --mm:orc -d:release --threads:on``
+    # (the style gate comes from ``config.nims``). Each has its own nimcache
+    # under ``build/``.
+    let serverBinary = nim.c(
+      source = "src/isonim_tui_serve.nim",
+      binary = "test-logs/isonim_tui_serve",
+      defines = @["release"],
+      paths = @["src", "tests"],
+      mm = "orc",
+      threadsOn = true,
+      nimcache = "build/nimcache/isonim_tui_serve",
+      extraInputs = @["src"],
+      actionId = "isonim_tui_serve.server_build")
+    let fixtureBinary = nim.c(
+      source = "tests/echo_packet_app.nim",
+      binary = "tests/echo_packet_app",
+      defines = @["release"],
+      paths = @["src", "tests"],
+      mm = "orc",
+      threadsOn = true,
+      nimcache = "build/nimcache/echo_packet_app",
+      extraInputs = @["src"],
+      actionId = "isonim_tui_serve.fixture_build")
 
     discard collect("test", testExecuteActions)
     discard collect("test-builds", testBuildActions)
+    discard collect("e2e-binaries", @[serverBinary, fixtureBinary])
