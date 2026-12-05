@@ -30,7 +30,17 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   than becoming a second reader of the packet stream — but nothing
   can un-merge the bytes once the child has written them.
 - Reference HTML/JS in `static/` that mounts xterm.js (CDN-hosted)
-  and exchanges packets with the bridge.
+  and exchanges packets with the bridge. It loads the WebGL renderer
+  (the canvas one where WebGL is unavailable) with `customGlyphs`, so
+  xterm.js draws box-drawing and block elements itself, and the
+  Unicode 11 width table.
+- The client's capabilities, DECLARED: xterm.js behind the bridge
+  cannot answer an app's start-up queries (a reply would have to come
+  back as input), so the page's first packet is `M caps|<json>` —
+  the xterm.js version, the renderer, `customGlyphs`, the Unicode
+  width table, truecolor and SGR mouse (`ClientCaps`,
+  `encodeCapsMeta` / `decodeCapsMeta` in `packet.nim`). A hosted app
+  reads it as its answers and asks nothing.
 - An in-memory static bundle (`ServeConfig.staticFiles`) for hosts
   that embed their frontend in their own executable, and a split
   `listen` / `boundPort` / `acceptLoop` so a caller can bind
@@ -60,12 +70,20 @@ parity without booting a browser.
 ## Commands
 
 ```sh
-just build           # compile every test as a smoke check
-just test            # run the integration suite (Nim only)
+just build           # repro build: server, fixture, suites (release + debug)
+just test            # repro test: every suite, release and debug (Nim)
 just test-e2e        # run the Playwright browser suite (separate target)
-just lint            # nim check + nixfmt --check
+just lint            # nim check + nixfmt --check + markdownlint
 just format          # nimpretty + nixfmt
 ```
+
+`just build` and `just test` run the Reprobuild graph in `repro.nim`, which
+takes a RunQuota lease for each action. The recipes that still call `nim`,
+`npm` or `npx` directly (`_matrix` and the `test-*` matrix recipes,
+`lint-nim`, `e2e-binaries`, `e2e-deps`, `test-e2e`) put the `{{rq}}` prefix
+from `runquota.just` in front of each heavy command; it is empty where
+RunQuota is not installed. `just test-runquota-bridge` checks that every one
+of them really takes a lease.
 
 ### Running the Playwright e2e suite locally
 
@@ -73,9 +91,8 @@ The browser test lives under `tests/e2e/`. It needs Node 20+ and a
 working Chromium. One-time bootstrap:
 
 ```sh
-cd tests/e2e
-npm install
-npx playwright install chromium    # ~280 MiB into ~/.cache/ms-playwright
+just e2e-deps   # npm install (+ npx playwright install chromium outside the
+                # Linux dev shell: ~280 MiB into ~/.cache/ms-playwright)
 ```
 
 Then:
@@ -110,6 +127,9 @@ tests/
                                      # real subprocess
   test_serve_bridge_child_io.nim      # stream integrity, stderr drain,
                                      # reaping, bind(0)
+  test_serve_binds_loopback_by_default.nim
+                                     # loopback default, non-loopback
+                                     # refusal, authCheck, CLI
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip (no I/O)
   test_serve_element_tree_roundtrip.nim
@@ -137,20 +157,25 @@ nim c -d:release -o:isonim-tui-serve src/isonim_tui_serve.nim
 # 2. Start the bridge against an isonim-tui app that uses WebDriver.
 ./isonim-tui-serve --port 8765 --static static --app "./my-app"
 
-# 3. Open http://localhost:8765/ in a browser.
+# 3. Open http://127.0.0.1:8765/ in a browser.
 ```
 
-`--address <ip>` binds one interface instead of all of them, and
-`--port 0` asks the kernel for an ephemeral port — the line the CLI
-prints then carries the port that was actually bound, flushed before
-the first accept, so a supervisor or a test never has to guess one.
+The server listens on loopback (`127.0.0.1`) by default. `--address <ip>`
+names another interface, but listening on a non-loopback address requires
+an authentication check, which only a program embedding the server can
+configure (`ServeConfig.authCheck`, below); the CLI therefore refuses any
+non-loopback `--address` and exits non-zero. `--port 0` asks the kernel
+for an ephemeral port — the line the CLI prints then carries the address
+and port that were actually bound, flushed before the first accept, so a
+supervisor or a test never has to guess one.
 
 ## Embedding the server
 
 ```nim
 let server = newServer(ServeConfig(
   port: Port(0),                 # the kernel chooses
-  address: "127.0.0.1",          # "" for every interface
+  # address defaults to "127.0.0.1" (loopback). Any other address
+  # needs `authCheck`, or `listen` raises NonLoopbackBindError.
   staticDir: "",                 # optional when staticFiles is set
   staticFiles: @[StaticFile(path: "/index.html",
                             mime: "text/html; charset=utf-8",
@@ -160,6 +185,13 @@ server.listen()                  # bind, do not accept yet
 echo "listening on port ", int(server.boundPort())
 waitFor server.acceptLoop()      # `serve()` is these three in a row
 ```
+
+`authCheck` is where a deployment plugs in its own authentication check:
+a `proc (req: Request): bool` called for every HTTP request, the WebSocket
+upgrade included, before anything else handles it. `false` answers
+`403 Forbidden` and the hosted app is not started. The library ships no
+check of its own. Loopback by default; listening on other interfaces
+requires an authentication check.
 
 `staticFiles` is consulted before `staticDir`, so an embedded page
 cannot be shadowed by a same-named file in the working directory.
