@@ -257,11 +257,17 @@ package isonim_tui_serve:
     # ``nim`` compiles every test binary (the ``buildNimUnittest.build``
     # edges below, matching the nimble file's ``requires "nim >= 2.0.0"``)
     # and is also invoked at RUN time by ``test_serve_packet_bridge`` to
-    # compile its ``echo_packet_app`` fixture; ``gcc`` is the C back-end
-    # ``nim c`` shells out to and links through. Sufficient for the
-    # path-mode resolver under ``nix develop``.
+    # compile its ``echo_packet_app`` fixture. Native Nim selects Clang on
+    # Darwin and GCC elsewhere as the C back-end ``nim c`` shells out to and
+    # links through; declare that actual backend so its identity and
+    # executable directory reach each compile action under action-scoped
+    # tool selection. Sufficient for the path-mode resolver under
+    # ``nix develop``.
     "nim >=2.0"
-    "gcc >=12"
+    when defined(macosx):
+      "clang"
+    else:
+      "gcc >=12"
 
   # Library declaration — the ``src/`` tree the tests put on ``--path`` is
   # importable when this package is consumed via ``uses: "isonim_tui_serve"``.
