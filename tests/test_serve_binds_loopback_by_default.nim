@@ -271,10 +271,14 @@ suite "isonim-tui-serve: binds loopback by default":
       skip()
     else:
       # Other loopback forms need no check either; each is read back from
-      # the bound socket. Linux routes all of 127.0.0.0/8 to loopback;
-      # `::1` is tried only when the host has IPv6 loopback.
-      var forms = @[("127.0.0.2", "127.0.0.2"), ("localhost", "127.0.0.1"),
-                    ("LOCALHOST", "127.0.0.1")]
+      # the bound socket. Linux routes all of 127.0.0.0/8 to loopback, so
+      # 127.0.0.2 is bindable there; macOS assigns only 127.0.0.1 to lo0,
+      # so binding 127.0.0.2 fails with "Can't assign requested address".
+      # `test_serve_is_loopback_address` checks the 127/8 classification on
+      # every platform. `::1` is tried only when the host has IPv6 loopback.
+      var forms = @[("localhost", "127.0.0.1"), ("LOCALHOST", "127.0.0.1")]
+      when defined(linux):
+        forms.add(("127.0.0.2", "127.0.0.2"))
       if ipv6LoopbackAvailable():
         forms.add(("::1", "::1"))
       for (address, expected) in forms:
