@@ -460,3 +460,362 @@ suite "isonim-tui-serve: bridge child I/O":
 
       server.close()
       pumpDispatcher(100)
+
+# ---------------------------------------------------------------------------
+# The HTTP side and the connection's end.
+#
+# Every verdict below is again an event or a byte string: what the server
+# answered, or whether it closed the connection. `rawExchange` reads until
+# the server closes (or the idle bound passes), so a handler that answers
+# twice is seen answering twice; `closedByServer` tells a close (EOF) from a
+# connection that is merely quiet, which `recvSomeOrIdle` cannot.
+# ---------------------------------------------------------------------------
+
+proc rawExchange(port: int; request: string): Future[string] {.async.} =
+  ## Send `request` verbatim and return everything the server sends until it
+  ## closes the connection or goes idle.
+  let sock = newAsyncSocket()
+  await sock.connect("127.0.0.1", Port(port))
+  await sock.send(request)
+  let fd = AsyncFD(getFd(sock))
+  var resp = ""
+  while true:
+    let chunk = await recvSomeOrIdle(fd, 65536)
+    if chunk.len == 0: break
+    resp.add chunk
+  sock.close()
+  return resp
+
+proc getRequest(port: int; path: string): string =
+  "GET " & path & " HTTP/1.1\r\nHost: 127.0.0.1:" & $port &
+    "\r\nConnection: close\r\n\r\n"
+
+proc headerValue(resp, name: string): string =
+  ## The value of header `name` in the FIRST response of `resp`.
+  let headEnd = resp.find("\r\n\r\n")
+  let head = if headEnd >= 0: resp[0 ..< headEnd] else: resp
+  for line in head.splitLines():
+    let colon = line.find(':')
+    if colon > 0 and cmpIgnoreCase(line[0 ..< colon], name) == 0:
+      return line[colon + 1 .. ^1].strip()
+  ""
+
+proc closedByServer(sock: AsyncSocket): Future[bool] {.async.} =
+  ## Whether the server closes `sock` (EOF) within the idle bound. Bytes that
+  ## arrive meanwhile are skipped. `false` means it was still open.
+  let fd = AsyncFD(getFd(sock))
+  while true:
+    let pending = recvSome(fd, 65536)
+    if not await withTimeout(pending, IdleTimeoutMs):
+      pending.callback = proc () = discard
+      return false
+    if pending.read().len == 0:
+      return true
+
+proc wsUpgradeRequest(port: int; upgrade = "websocket";
+                      key = "dGhlIHNhbXBsZSBub25jZQ=="): string =
+  result = "GET / HTTP/1.1\r\nHost: 127.0.0.1:" & $port & "\r\n" &
+           "Upgrade: " & upgrade & "\r\nConnection: Upgrade\r\n"
+  if key.len > 0:
+    result.add "Sec-WebSocket-Key: " & key & "\r\n"
+  result.add "Sec-WebSocket-Version: 13\r\n\r\n"
+
+proc upgradeFlow(port: int;
+                 request: string): Future[(string, AsyncSocket)] {.async.} =
+  ## Send an upgrade request; return the response head and the still-open
+  ## socket.
+  let sock = newAsyncSocket()
+  await sock.connect("127.0.0.1", Port(port))
+  await sock.send(request)
+  let fd = AsyncFD(getFd(sock))
+  var resp = ""
+  while not resp.contains("\r\n\r\n"):
+    let chunk = await recvSomeOrIdle(fd, 4096)
+    if chunk.len == 0: break
+    resp.add chunk
+  return (resp, sock)
+
+proc controlFrameFlow(port: int): Future[seq[string]] {.async.} =
+  ## A packet inside a TEXT frame, then a ping whose payload looks like a
+  ## packet, then a binary packet: the app sees the first and the last.
+  let sock = await connectWs(port)
+  await sock.send(encodeWsClientFrame(wsOpText,
+    encodePacket(PacketTypeInput, "in-text|"), randMaskKey()))
+  await sock.send(encodeWsClientFrame(wsOpPing,
+    encodePacket(PacketTypeInput, "in-ping|"), randMaskKey()))
+  await sendPacket(sock, PacketTypeInput, "in-binary|")
+  let got = await collectPayloads(sock, 2)
+  sock.close()
+  return got
+
+proc closeFrameFlow(port: int): Future[(string, bool)] {.async.} =
+  ## Ask for the child's pid, then send a Close frame and keep the socket
+  ## open: the bridge must end the connection itself.
+  let sock = await connectWs(port)
+  await sendPacket(sock, PacketTypeMeta, "pid")
+  let got = await collectPayloads(sock, 1)
+  await sock.send(encodeWsClientFrame(wsOpClose, "\x03\xE8", randMaskKey()))
+  let closed = await closedByServer(sock)
+  sock.close()
+  let answer = if got.len == 1: got[0] else: ""
+  return (answer, closed)
+
+proc childExitFlow(port: int): Future[(string, bool)] {.async.} =
+  ## Ask for the child's pid, then tell it to exit and keep the socket open:
+  ## the bridge must end the connection once the app is gone.
+  let sock = await connectWs(port)
+  await sendPacket(sock, PacketTypeMeta, "pid")
+  let got = await collectPayloads(sock, 1)
+  await sendPacket(sock, PacketTypeMeta, "quit")
+  let closed = await closedByServer(sock)
+  sock.close()
+  let answer = if got.len == 1: got[0] else: ""
+  return (answer, closed)
+
+proc kindsFlow(port: int): Future[seq[(char, string)]] {.async.} =
+  ## Make the app answer with an `M` packet, then a `D` packet; return every
+  ## packet that came back, kind included.
+  let sock = await connectWs(port)
+  await sendPacket(sock, PacketTypeMeta, "meta:from-app")
+  await sendPacket(sock, PacketTypeInput, "after|")
+  let fd = AsyncFD(getFd(sock))
+  var dec = initWsFrameDecoder()
+  var parser = initPacketParser()
+  var got: seq[(char, string)] = @[]
+  while got.len < 2:
+    let chunk = await recvSomeOrIdle(fd, 65536)
+    if chunk.len == 0: break
+    dec.feed(chunk)
+    while true:
+      let msg = dec.popMessage()
+      if not msg.complete: break
+      parser.feedString(msg.payload)
+      while parser.pendingPackets() > 0:
+        let (_, kind, payload) = parser.pop()
+        got.add((kind, payload))
+  sock.close()
+  return got
+
+proc waitGone(pid: int): char =
+  var state = procState(pid)
+  let deadline = epochTime() + float(ReapTimeoutMs) / 1000.0
+  while state != '-' and epochTime() < deadline:
+    pumpDispatcher(50)
+    state = procState(pid)
+  state
+
+suite "isonim-tui-serve: HTTP handshake, static files and connection end":
+
+  setup:
+    randomize()
+
+  test "test_serve_upgrade_answers_rfc6455_handshake":
+    ## RFC 6455 §4.2.2: 101, `Upgrade: websocket`, `Connection: Upgrade` and
+    ## the accept key for the request's key — the RFC's own sample pair.
+    ## The `Upgrade` token is case-insensitive (RFC 7230 §6.7), and the
+    ## whitespace around a header value is not part of it (RFC 7230 §3.2.4).
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: "", launchApp: nil))
+      let port = int(server.boundPort())
+      for (token, key) in [("websocket", "dGhlIHNhbXBsZSBub25jZQ=="),
+                           ("WebSocket", "dGhlIHNhbXBsZSBub25jZQ=="),
+                           ("websocket", "dGhlIHNhbXBsZSBub25jZQ== \t")]:
+        checkpoint("Upgrade: " & token & ", key: [" & key & "]")
+        let resp = waitFor rawExchange(port,
+                                       wsUpgradeRequest(port, token, key))
+        check resp.startsWith("HTTP/1.1 101")
+        check cmpIgnoreCase(headerValue(resp, "Upgrade"), "websocket") == 0
+        check cmpIgnoreCase(headerValue(resp, "Connection"), "Upgrade") == 0
+        check headerValue(resp, "Sec-WebSocket-Accept") ==
+          "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_upgrade_without_key_is_refused":
+    when defined(windows):
+      skip()
+    else:
+      var launches = 0
+      let launcher = proc (): Process {.closure, gcsafe.} =
+        {.cast(gcsafe).}:
+          inc launches
+          startProcess("cat", options = {poUsePath})
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: "",
+        launchApp: launcher))
+      let port = int(server.boundPort())
+      let resp = waitFor rawExchange(port, wsUpgradeRequest(port, key = ""))
+      check resp.startsWith("HTTP/1.1 400")
+      check "Sec-WebSocket-Accept" notin resp
+      check launches == 0
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_upgrade_without_app_closes_the_connection":
+    ## With no `launchApp` the upgrade is answered and the connection then
+    ## closed, not left open with nothing behind it.
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: "", launchApp: nil))
+      let port = int(server.boundPort())
+      let (head, sock) = waitFor upgradeFlow(port, wsUpgradeRequest(port))
+      check head.startsWith("HTTP/1.1 101")
+      check waitFor closedByServer(sock)
+      sock.close()
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_static_mime_types_and_single_response":
+    ## Content-Type by extension from `staticDir`; an in-memory file's own
+    ## `mime` wins, and an empty one falls back to the extension. Exactly one
+    ## response per request: an in-memory hit does not also read the disk.
+    when defined(windows):
+      skip()
+    else:
+      let dir = getTempDir() / ("isonim_tui_serve_mime_" & $getpid())
+      createDir(dir)
+      defer: removeDir(dir)
+      writeFile(dir / "index.html", "FROM DISK")
+      writeFile(dir / "app.js", "js")
+      writeFile(dir / "site.css", "css")
+      writeFile(dir / "blob.dat", "dat")
+      writeFile(dir / "plain.txt", "DISK TEXT")
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: dir,
+        staticFiles: @[
+          StaticFile(path: "/plain.txt", mime: "text/plain",
+                     body: "MEMORY TEXT"),
+          StaticFile(path: "/bundle.js", mime: "", body: "bundle")],
+        launchApp: nil))
+      let port = int(server.boundPort())
+      for (path, mime, body) in [
+          ("/", "text/html; charset=utf-8", "FROM DISK"),
+          ("/index.html", "text/html; charset=utf-8", "FROM DISK"),
+          ("/app.js", "application/javascript", "js"),
+          ("/site.css", "text/css", "css"),
+          ("/blob.dat", "application/octet-stream", "dat"),
+          ("/plain.txt", "text/plain", "MEMORY TEXT"),
+          ("/bundle.js", "application/javascript", "bundle")]:
+        checkpoint(path)
+        let resp = waitFor rawExchange(port, getRequest(port, path))
+        check resp.startsWith("HTTP/1.1 200")
+        check headerValue(resp, "Content-Type") == mime
+        check resp.endsWith("\r\n\r\n" & body)
+        check resp.count("HTTP/1.1 ") == 1
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_static_refuses_paths_outside_static_dir":
+    ## No directory traversal: a `..` segment is a 400, and the file it
+    ## names is never sent.
+    when defined(windows):
+      skip()
+    else:
+      let root = getTempDir() / ("isonim_tui_serve_trav_" & $getpid())
+      createDir(root / "pub")
+      defer: removeDir(root)
+      writeFile(root / "pub" / "index.html", "public")
+      writeFile(root / "secret.txt", "SECRET-OUTSIDE-STATIC-DIR")
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: root / "pub",
+        launchApp: nil))
+      let port = int(server.boundPort())
+      for path in ["/../secret.txt", "/sub/../../secret.txt"]:
+        checkpoint(path)
+        let resp = waitFor rawExchange(port, getRequest(port, path))
+        check resp.startsWith("HTTP/1.1 400")
+        check "SECRET" notin resp
+        check resp.count("HTTP/1.1 ") == 1
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_without_static_dir_serves_no_files_from_cwd":
+    ## `staticDir` is optional when `staticFiles` is set; left empty, it
+    ## names no directory — in particular not the working directory.
+    when defined(windows):
+      skip()
+    else:
+      let probe = "isonim_tui_serve_cwd_probe_" & $getpid() & ".txt"
+      writeFile(getCurrentDir() / probe, "CWD-FILE")
+      defer: removeFile(getCurrentDir() / probe)
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: "",
+        staticFiles: @[StaticFile(path: "/index.html", mime: "",
+                                  body: "embedded")],
+        launchApp: nil))
+      let port = int(server.boundPort())
+      let resp = waitFor rawExchange(port, getRequest(port, "/" & probe))
+      check resp.startsWith("HTTP/1.1 404")
+      check "CWD-FILE" notin resp
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_bridge_text_frames_carry_packets_control_frames_do_not":
+    ## A packet may arrive in a binary or a text frame; a ping's payload is
+    ## the peer's, not the app's input.
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: ".",
+        launchApp: makeLauncher(fixturePath(), mergeStderr = false)))
+      let port = int(server.boundPort())
+      let got = waitFor controlFrameFlow(port)
+      check got == @["echo:in-text|", "echo:in-binary|"]
+      server.close()
+      pumpDispatcher(200)
+
+  test "test_serve_bridge_close_frame_ends_the_connection":
+    ## A Close frame ends the session: the bridge closes the socket and
+    ## reaps the app without waiting for the client to hang up.
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: ".",
+        launchApp: makeLauncher(fixturePath(), mergeStderr = false)))
+      let port = int(server.boundPort())
+      let (answer, closed) = waitFor closeFrameFlow(port)
+      require answer.startsWith("pid:")
+      check closed
+      check waitGone(parseInt(answer[4 ..^ 1])) == '-'
+      server.close()
+      pumpDispatcher(200)
+
+  test "test_serve_bridge_app_exit_ends_the_connection":
+    ## When the hosted app exits, the browser's connection ends with it
+    ## rather than staying open with nothing behind it.
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: ".",
+        launchApp: makeLauncher(fixturePath(), mergeStderr = false)))
+      let port = int(server.boundPort())
+      let (answer, closed) = waitFor childExitFlow(port)
+      require answer.startsWith("pid:")
+      check closed
+      check waitGone(parseInt(answer[4 ..^ 1])) == '-'
+      server.close()
+      pumpDispatcher(200)
+
+  test "test_serve_bridge_keeps_the_kind_of_each_app_packet":
+    ## The app's packets reach the browser as they were written: an `M`
+    ## packet stays an `M` packet.
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: ".",
+        launchApp: makeLauncher(fixturePath(), mergeStderr = false)))
+      let port = int(server.boundPort())
+      let got = waitFor kindsFlow(port)
+      check got == @[(PacketTypeMeta, "from-app"),
+                     (PacketTypeDisplay, "echo:after|")]
+      server.close()
+      pumpDispatcher(200)
