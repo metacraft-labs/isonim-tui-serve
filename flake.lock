@@ -1936,7 +1936,8 @@
         "nixpkgs": [
           "nixos-modules",
           "nixpkgs-unstable"
-        ]
+        ],
+        "standard-hooks-src": "standard-hooks-src"
       }
     },
     "rust-analyzer-src": {
@@ -2008,6 +2009,23 @@
       "original": {
         "type": "git",
         "url": "https://spectrum-os.org/git/spectrum"
+      }
+    },
+    "standard-hooks-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794829136,
+        "narHash": "sha256-29TZ+ttH5C2qeb6zEMWICUQ55u/1PjpEhMJgAVvtcZg=",
+        "owner": "metacraft-labs",
+        "repo": "devops-modules",
+        "rev": "a69415adff173f1a1649f3e27360fe10c53af3c8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "metacraft-labs",
+        "repo": "devops-modules",
+        "rev": "a69415adff173f1a1649f3e27360fe10c53af3c8",
+        "type": "github"
       }
     },
     "systems": {

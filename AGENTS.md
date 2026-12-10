@@ -1,6 +1,6 @@
 # isonim-tui-serve
 
-WebSocket bridge for the M26 *packet driver* in
+WebSocket bridge for the M26 _packet driver_ in
 [isonim-tui](../isonim-tui). Hosts a TUI app process and forwards
 its `D`/`M`/`P` stdio packet stream to/from a browser tab running
 [xterm.js](https://xtermjs.org/).
@@ -48,7 +48,7 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
 
 ## Status (M26)
 
-This repo lands as part of *isonim-tui's* M26 milestone. The packet
+This repo lands as part of _isonim-tui's_ M26 milestone. The packet
 driver itself (`isonim_tui/drivers/web_driver.nim`) is the
 load-bearing change in the corresponding sibling repo; the bridge
 here is the optional serve-as-browser path that completes the
@@ -84,6 +84,17 @@ takes a RunQuota lease for each action. The recipes that still call `nim`,
 from `runquota.just` in front of each heavy command; it is empty where
 RunQuota is not installed. `just test-runquota-bridge` checks that every one
 of them really takes a lease.
+
+### Git hooks
+
+The flake's hook set (`checks.<system>.pre-commit`, run by
+`nix flake check`) is the named MCL standard hook set, imported from
+devops-modules' `git-hooks/standard-hooks.nix` through the source-only
+`standard-hooks-src` input pinned in `flake.lock`, merged with
+`check-merge-conflicts` and `just lint`. The set's members (large-file
+ceiling, `.ct` recording ban, end-of-file, EditorConfig, nixfmt,
+terraform-format, prettier) come from the pin; bump the pin to pick up a
+new member. `just test-hooks` checks the evaluated set.
 
 ### Running the Playwright e2e suite locally
 
