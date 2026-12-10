@@ -18,9 +18,9 @@
 ## extensions, fragmented messages > 1 frame, or TLS — this is a
 ## development-time bridge, not a production-edge gateway.
 ##
-## *Charter §1.* Every value flowing through the public API is
-## value-typed. The server itself is a `ref object` because it owns a
-## listening socket and a child process handle.
+## Every value flowing through the public API is value-typed. The
+## server itself is a `ref object` because it owns a listening socket
+## and a child process handle.
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, base64,
             httpcore, importutils, nativesockets, net, os, oserrors, osproc,
