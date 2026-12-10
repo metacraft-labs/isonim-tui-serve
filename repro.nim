@@ -254,10 +254,13 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
                      "repro.nim"]),
   # The public-citation gate: reads every text file of the checkout at run
   # time (no socket, no child). No OS gate. Run in parallel.
+  # Its inputs list each top-level entry of the checkout by hand: a new
+  # top-level file or directory must be added here too, or a change to it
+  # alone does not re-run the gate.
   ServeTestSpec(source: "tests/test_no_private_spec_citations.nim",
     binary: "build/test-bin/test_no_private_spec_citations", pool: "",
     runtimeInputs: @["src", "tests", "static", "scripts", ".github",
-                     ".agents", ".envrc", ".gitignore",
+                     ".agents", ".editorconfig", ".envrc", ".gitignore",
                      ".pre-commit-config.yaml", "README.md", "AGENTS.md",
                      "Justfile", "runquota.just", "LICENSE", "config.nims",
                      "flake.nix", "flake.lock", "isonim_tui_serve.nimble",

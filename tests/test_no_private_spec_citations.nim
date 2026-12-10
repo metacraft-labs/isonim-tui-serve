@@ -95,7 +95,7 @@ suite "the detector catches a planted citation":
       @["example" & specs]
     check citations("governed by `acme" & pm & "/policies/x.md`") ==
       @["acme" & pm]
-    check citations("## ``tool" & specs & "/Package-Model.md``") ==
+    check citations("## ``tool" & specs & "/Other-Spec.md``") ==
       @["tool" & specs]
     check citations("the `acme" & pm & "` repo") == @["acme" & pm]
     check citations("in the acme" & specs) == @["acme" & specs]
