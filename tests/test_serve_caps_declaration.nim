@@ -141,6 +141,59 @@ suite "isonim-tui-serve: the caps| capability declaration":
     refused(encodeCapsMeta(Declared).replace("\"11\"", "\"15\""),
             "unicodeVersion")
 
+  test "each flag is its own field, both ways":
+    # `Declared` sets every flag and the `dom` case none, so neither can tell
+    # one flag from another. Each case below sets a different subset.
+    let cases = [
+      ClientCaps(xtermJs: "5.3.0", renderer: "canvas", customGlyphs: true,
+                 unicodeVersion: "6", truecolor: false, sgrMouse: false),
+      ClientCaps(xtermJs: "5.3.0", renderer: "webgl", customGlyphs: false,
+                 unicodeVersion: "11", truecolor: true, sgrMouse: false),
+      ClientCaps(xtermJs: "5.3.0", renderer: "dom", customGlyphs: false,
+                 unicodeVersion: "6", truecolor: false, sgrMouse: true)]
+    for c in cases:
+      checkpoint($c)
+      check decodeCapsMeta(encodeCapsMeta(c)) == c
+    check encodeCapsMeta(cases[0]) ==
+      "caps|{\"xtermJs\":\"5.3.0\",\"renderer\":\"canvas\"," &
+      "\"customGlyphs\":true,\"unicodeVersion\":\"6\"," &
+      "\"truecolor\":false,\"sgrMouse\":false}"
+    check encodeCapsMeta(cases[1]) ==
+      "caps|{\"xtermJs\":\"5.3.0\",\"renderer\":\"webgl\"," &
+      "\"customGlyphs\":false,\"unicodeVersion\":\"11\"," &
+      "\"truecolor\":true,\"sgrMouse\":false}"
+
+  test "every documented renderer and width table is accepted":
+    for r in ["webgl", "canvas", "dom"]:
+      for u in ["6", "11"]:
+        var c = Declared
+        c.renderer = r
+        c.unicodeVersion = u
+        check decodeCapsMeta(encodeCapsMeta(c)) == c
+
+  test "the prefix must open the payload, and string fields must be strings":
+    check not ("resize|" & encodeCapsMeta(Declared)).isCapsMeta
+    check not (" " & encodeCapsMeta(Declared)).isCapsMeta
+    expect TuiPacketProtocolError:
+      discard decodeCapsMeta("M" & encodeCapsMeta(Declared))
+    for field in ["xtermJs", "renderer", "unicodeVersion"]:
+      var msg = ""
+      let body = encodeCapsMeta(Declared).multiReplace(
+        ("\"" & field & "\":\"5.3.0\"", "\"" & field & "\":5"),
+        ("\"" & field & "\":\"webgl\"", "\"" & field & "\":true"),
+        ("\"" & field & "\":\"11\"", "\"" & field & "\":11"))
+      checkpoint(body)
+      try:
+        discard decodeCapsMeta(body)
+      except TuiPacketProtocolError as e:
+        msg = e.msg
+      check field in msg
+
+  test "an escaped version string round-trips":
+    var c = Declared
+    c.xtermJs = "5.3.0 \"beta\"\\x"
+    check decodeCapsMeta(encodeCapsMeta(c)) == c
+
   test "through the bridge, the declaration reaches the app first, on every connection":
     when defined(windows):
       skip()

@@ -67,3 +67,149 @@ suite "isonim-tui-serve: WebSocket framing":
     # RFC 6455 §1.3: dGhlIHNhbXBsZSBub25jZQ== → s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
     check computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==") ==
       "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+# ---------------------------------------------------------------------------
+# The bytes on the wire, not only the round trip. The decoder accepts any
+# length encoding and ignores FIN, so a round trip cannot see a server frame
+# that a browser would refuse: RFC 6455 §5.2 requires FIN=1 on an unfragmented
+# message and the MINIMAL length encoding (7 bits up to 125, 16 bits up to
+# 65535, 64 bits above), big-endian.
+# ---------------------------------------------------------------------------
+
+proc header(frame: string; n: int): seq[int] =
+  for i in 0 ..< n: result.add int(uint8(frame[i]))
+
+proc masked(payload: string; mask: array[4, byte]): string =
+  result = newString(payload.len)
+  for i in 0 ..< payload.len:
+    result[i] = char(uint8(payload[i]) xor mask[i mod 4])
+
+proc decodeAll(bytes: string): seq[WsMessage] =
+  var dec = initWsFrameDecoder()
+  dec.feed(bytes)
+  while true:
+    let m = dec.popMessage()
+    if not m.complete: break
+    result.add m
+
+suite "isonim-tui-serve: WebSocket frame bytes (RFC 6455 §5.2)":
+
+  test "server frames carry FIN and the opcode in the first byte":
+    check header(encodeWsBinaryFrame("x"), 1) == @[0x82]
+    check header(encodeWsTextFrame("x"), 1) == @[0x81]
+    check header(encodeWsFrame(wsOpClose, ""), 1) == @[0x88]
+    check header(encodeWsFrame(wsOpPing, ""), 1) == @[0x89]
+    check header(encodeWsFrame(wsOpPong, ""), 1) == @[0x8A]
+
+  test "server frames use the minimal big-endian length encoding":
+    # 125 is the largest 7-bit length; 126 is the first 16-bit one.
+    let f125 = encodeWsBinaryFrame(newString(125))
+    check header(f125, 2) == @[0x82, 125]
+    check f125.len == 2 + 125
+    let f126 = encodeWsBinaryFrame(newString(126))
+    check header(f126, 4) == @[0x82, 126, 0x00, 126]
+    check f126.len == 4 + 126
+    let f300 = encodeWsBinaryFrame(newString(0x012C))
+    check header(f300, 4) == @[0x82, 126, 0x01, 0x2C]
+    # 65535 is the largest 16-bit length; 65536 is the first 64-bit one.
+    let f65535 = encodeWsBinaryFrame(newString(65535))
+    check header(f65535, 4) == @[0x82, 126, 0xFF, 0xFF]
+    check f65535.len == 4 + 65535
+    let f65536 = encodeWsBinaryFrame(newString(65536))
+    check header(f65536, 10) == @[0x82, 127, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00]
+    check f65536.len == 10 + 65536
+    let f70000 = encodeWsBinaryFrame(newString(70_000))
+    check header(f70000, 10) == @[0x82, 127, 0, 0, 0, 0, 0, 0x01, 0x11, 0x70]
+
+  test "client frames set MASK, use the minimal length encoding and mask every byte":
+    let mask: array[4, byte] = [byte 0x11, 0x22, 0x33, 0x44]
+    let short = encodeWsClientFrame(wsOpBinary, "abcdef", mask)
+    check header(short, 6) == @[0x82, 0x80 or 6, 0x11, 0x22, 0x33, 0x44]
+    check short[6 .. ^1] == masked("abcdef", mask)
+    let f126 = encodeWsClientFrame(wsOpBinary, newString(126), mask)
+    check header(f126, 4) == @[0x82, 0x80 or 126, 0x00, 126]
+    let f65535 = encodeWsClientFrame(wsOpText, newString(65535), mask)
+    check header(f65535, 4) == @[0x81, 0x80 or 126, 0xFF, 0xFF]
+    let f65536 = encodeWsClientFrame(wsOpBinary, newString(65536), mask)
+    check header(f65536, 10) ==
+      @[0x82, 0x80 or 127, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00]
+    check f65536[10 .. 13] == "\x11\x22\x33\x44"
+
+  test "every opcode survives the decoder":
+    let mask: array[4, byte] = [byte 5, 6, 7, 8]
+    for op in [wsOpText, wsOpBinary, wsOpClose, wsOpPing, wsOpPong]:
+      let msgs = decodeAll(encodeWsClientFrame(op, "p", mask))
+      check msgs.len == 1
+      check msgs[0].opcode == op
+      check msgs[0].payload == "p"
+
+  test "a hand-built masked frame decodes with the key's four bytes in turn":
+    # Built byte by byte from RFC 6455 §5.3, independent of the encoder.
+    let key = [byte 0x37, 0xFA, 0x21, 0x3D]
+    let frame = "\x81\x85\x37\xFA\x21\x3D" & masked("Hello", key)
+    let msgs = decodeAll(frame)
+    check msgs.len == 1
+    check msgs[0].opcode == wsOpText
+    check msgs[0].payload == "Hello"
+    # A 16-bit and a 64-bit length, hand-built.
+    var body = newString(300)
+    for i in 0 ..< body.len: body[i] = char(i mod 251)
+    let f16 = "\x82\xFE\x01\x2C\x01\x02\x03\x04" &
+              masked(body, [byte 1, 2, 3, 4])
+    check decodeAll(f16)[0].payload == body
+    let f64 = "\x82\xFF\x00\x00\x00\x00\x00\x00\x01\x2C\x01\x02\x03\x04" &
+              masked(body, [byte 1, 2, 3, 4])
+    check decodeAll(f64)[0].payload == body
+
+  test "several frames in one feed come out in order, each once":
+    let mask: array[4, byte] = [byte 9, 9, 9, 9]
+    let bytes = encodeWsClientFrame(wsOpBinary, "first", mask) &
+                encodeWsClientFrame(wsOpText, "second", mask) &
+                encodeWsClientFrame(wsOpBinary, "third", mask)
+    var dec = initWsFrameDecoder()
+    dec.feed(bytes)
+    var got: seq[string] = @[]
+    while true:
+      let m = dec.popMessage()
+      if not m.complete: break
+      got.add m.payload
+    check got == @["first", "second", "third"]
+    check not dec.popMessage().complete
+
+  test "an empty decoder has no message":
+    var dec = initWsFrameDecoder()
+    check not dec.popMessage().complete
+    dec.feed("")
+    check not dec.popMessage().complete
+
+  test "a frame followed by part of the next keeps only the unread part":
+    let mask: array[4, byte] = [byte 1, 2, 3, 4]
+    let a = encodeWsClientFrame(wsOpBinary, "alpha", mask)
+    let b = encodeWsClientFrame(wsOpBinary, "bravo", mask)
+    var dec = initWsFrameDecoder()
+    dec.feed(a & b[0 ..< 3])
+    let first = dec.popMessage()
+    check first.complete and first.payload == "alpha"
+    check not dec.popMessage().complete
+    dec.feed(b[3 .. ^1])
+    let second = dec.popMessage()
+    check second.complete and second.payload == "bravo"
+    check not dec.popMessage().complete
+
+  test "a frame fed one byte at a time completes only on its last byte":
+    # Every header shape: 7-bit, 16-bit and 64-bit lengths, each masked.
+    let mask: array[4, byte] = [byte 0xA1, 0xB2, 0xC3, 0xD4]
+    for size in [5, 300, 70_000]:
+      var payload = newString(size)
+      for i in 0 ..< size: payload[i] = char(i mod 256)
+      let frame = encodeWsClientFrame(wsOpBinary, payload, mask)
+      var dec = initWsFrameDecoder()
+      var early = 0
+      for i in 0 ..< frame.len - 1:
+        dec.feed(frame[i .. i])
+        if i < 16 and dec.popMessage().complete: inc early
+      check early == 0
+      dec.feed(frame[^1 .. ^1])
+      let m = dec.popMessage()
+      check m.complete
+      check m.payload == payload

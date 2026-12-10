@@ -16,6 +16,8 @@
 ##                    any `n` above the 64 KiB pipe capacity wedges this
 ##                    process mid-write and the `D` never comes.
 ##   * `quit`       — exit.
+##   * `meta:<text>` — answer with an `M` packet `<text>` (not a `D`), so a
+##                    test can see the bridge keep each packet's kind.
 ##   * `caps|<json>` — a client's capability declaration: decode it with
 ##                    the library's own `decodeCapsMeta` and answer
 ##                    `D "caps:<renderer>,<unicodeVersion>,<customGlyphs>"`,
@@ -61,6 +63,8 @@ proc main() =
               "," & c.unicodeVersion & "," & $c.customGlyphs))
           except TuiPacketProtocolError as e:
             writeAll(STDOUT_FILENO, encodePacket('D', "caps-refused:" & e.msg))
+        elif payload.startsWith("meta:"):
+          writeAll(STDOUT_FILENO, encodePacket('M', payload[5 ..^ 1]))
         elif payload == "pid":
           writeAll(STDOUT_FILENO, encodePacket('D', "pid:" & $getpid()))
         elif payload.startsWith("log:"):

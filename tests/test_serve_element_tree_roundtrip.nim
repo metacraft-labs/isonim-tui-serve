@@ -107,3 +107,100 @@ suite "RS-M13: element-tree body codec":
     check key1 == key2
     check key1.contains("80x24")
     check key1.contains("a:1,2,3,4")
+
+# ---------------------------------------------------------------------------
+# Escaping, refusal and the cadence key. The bodies above use only
+# identifier-safe strings and well-formed JSON, so they cannot tell a
+# serializer that escapes per RFC 8259 from one that does not, or a decoder
+# that refuses a malformed body with `TuiPacketProtocolError` (what a bridge
+# turns into close status 1002) from one that crashes or guesses.
+# ---------------------------------------------------------------------------
+
+proc oneElement(id: string): TuiElementTreeManifest =
+  TuiElementTreeManifest(frameSeq: 1, surfaceCols: 80, surfaceRows: 24,
+    elements: @[TuiElementEntry(id: id, componentPath: "p", kind: "k",
+      bounds: TuiElementBounds(x: 1, y: 2, w: 3, h: 4))])
+
+const ValidBody =
+  "{\"type\":\"element-tree\",\"boundsUnit\":\"cells\"" &
+  ",\"frameSeq\":1,\"surfaceCols\":80,\"surfaceRows\":24" &
+  ",\"elements\":[{\"id\":\"a\",\"componentPath\":\"p\",\"kind\":\"k\"" &
+  ",\"bounds\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4}}]}"
+
+suite "RS-M13: element-tree escaping, refusals and manifestKey":
+
+  test "strings are escaped per RFC 8259, byte for byte":
+    let id = "q\"b\\n\nr\rt\tc\x01u\x1f sp"
+    let body = encodeElementTreeBody(oneElement(id))
+    check "\"id\":\"q\\\"b\\\\n\\nr\\rt\\tc\\u0001u\\u001f sp\"" in body
+    check "\b\f".len == 2
+    let bf = encodeElementTreeBody(oneElement("\b\f"))
+    check "\"id\":\"\\b\\f\"" in bf
+
+  test "escaped strings decode back to the original":
+    for id in ["quote\"d", "back\\slash", "line\nbreak", "ctl\x01\x1f\x7f",
+               "tab\tcr\r", "plain words", "utf8 \xC3\xA9"]:
+      let decoded = decodeElementTreeBody(encodeElementTreeBody(oneElement(id)))
+      checkpoint(id)
+      check decoded.elements.len == 1
+      check decoded.elements[0].id == id
+
+  test "the valid reference body decodes":
+    let m = decodeElementTreeBody(ValidBody)
+    check m.surfaceCols == 80 and m.surfaceRows == 24
+    check m.elements[0].bounds == TuiElementBounds(x: 1, y: 2, w: 3, h: 4)
+
+  test "malformed bodies are refused with TuiPacketProtocolError":
+    for bad in [
+        "not json",
+        "[]",
+        ValidBody.replace("\"type\":\"element-tree\"",
+                          "\"type\":\"select-story\""),
+        ValidBody.replace("\"type\":\"element-tree\"", "\"type\":7"),
+        ValidBody.replace("\"boundsUnit\":\"cells\"", "\"boundsUnit\":1"),
+        ValidBody.replace("\"frameSeq\":1", "\"frameSeq\":\"1\""),
+        ValidBody.replace("\"surfaceRows\":24", "\"surfaceRows\":2.5"),
+        ValidBody.replace("\"elements\":[", "\"elements\":{\"e\":[") & "}",
+        ValidBody.replace("\"elements\":[{", "\"elements\":[7,{"),
+        ValidBody.replace("\"id\":\"a\"", "\"id\":1"),
+        ValidBody.replace("\"kind\":\"k\"", "\"kind\":null"),
+        ValidBody.replace("\"bounds\":{\"x\":1,\"y\":2,\"w\":3,\"h\":4}",
+                          "\"bounds\":[1,2,3,4]"),
+        ValidBody.replace("\"h\":4", "\"h\":\"4\""),
+        ValidBody.replace(",\"h\":4", "")]:
+      checkpoint(bad)
+      expect TuiPacketProtocolError:
+        discard decodeElementTreeBody(bad)
+
+  test "isElementTreeBody probes the type tag, not any mention":
+    check isElementTreeBody(ValidBody)
+    check not isElementTreeBody(
+      "{\"type\":\"select-story\",\"group\":\"g\",\"name\":\"element-tree\"" &
+      ",\"kind\":\"k\",\"storyId\":\"element-tree\"}")
+    check not isElementTreeBody(encodeCapsMeta(ClientCaps()))
+
+  test "manifestKey changes with every id, bound and surface dimension":
+    let base = oneElement("a")
+    let key = manifestKey(base)
+    var other = base
+    other.elements[0].id = "b"
+    check manifestKey(other) != key
+    for i in 0 .. 3:
+      var moved = base
+      case i
+      of 0: moved.elements[0].bounds.x = 9
+      of 1: moved.elements[0].bounds.y = 9
+      of 2: moved.elements[0].bounds.w = 9
+      else: moved.elements[0].bounds.h = 9
+      check manifestKey(moved) != key
+    var resized = base
+    resized.surfaceRows = 25
+    check manifestKey(resized) != key
+    resized = base
+    resized.surfaceCols = 81
+    check manifestKey(resized) != key
+    # frameSeq is a counter, not content: the cadence rule emits only on
+    # an (id, bounds) or surface change.
+    var later = base
+    later.frameSeq = 99
+    check manifestKey(later) == key
