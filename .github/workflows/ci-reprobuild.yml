@@ -62,7 +62,7 @@ jobs:
       # so we mint per-run tokens from the app secrets stored at repo
       # level (CI_TOKEN_PROVIDER_APP_ID + CI_TOKEN_PROVIDER_PRIVATE_KEY).
       # Minted before the sibling clones so the workspace-lock manifest
-      # checkout (private metacraft-manifests) can authenticate.
+      # checkout can authenticate.
       - name: Mint installation token for cross-repo sibling clones
         id: ci_token
         uses: actions/create-github-app-token@v2

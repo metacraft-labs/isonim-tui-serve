@@ -294,9 +294,8 @@ test.describe("isonim-tui-serve: browser e2e", () => {
       })
       .toContain("paste|y");
 
-    // The page's FIRST packet declared the client (`caps|…`, §3.5 of
-    // CodeTracer-TUI-Terminal-Adaptation.md): the fixture decoded it with the
-    // library's own `decodeCapsMeta` and answered `caps:<renderer>,<unicode>,
+    // The page's FIRST packet declared the client (`caps|…`): the fixture
+    // decoded it with the library's own `decodeCapsMeta` and answered `caps:<renderer>,<unicode>,
     // <customGlyphs>` ahead of the echo. A renderer that draws its own box
     // and block glyphs, and the Unicode 11 width table.
     const text = await readTerminalText(page);

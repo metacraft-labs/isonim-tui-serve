@@ -273,8 +273,8 @@ proc manifestKey*(m: TuiElementTreeManifest): string =
 #           "unicodeVersion":"11","truecolor":true,"sgrMouse":true}
 #
 # as its FIRST packet, before `resize|…`, and a hosted app reads it as the
-# answers to the questions it would otherwise have asked (CodeTracer-TUI-
-# Terminal-Adaptation.md §3.5) and asks nothing. Fields:
+# answers to the questions it would otherwise have asked, and asks nothing.
+# Fields:
 #
 #   * `xtermJs`        — the xterm.js version the page loaded;
 #   * `renderer`       — `webgl`, `canvas` or `dom`: the renderer that loaded;

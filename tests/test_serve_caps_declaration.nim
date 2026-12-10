@@ -1,5 +1,5 @@
 ## test_serve_caps_declaration — the client's capability declaration, the
-## `caps|` M packet (CodeTracer-TUI-Terminal-Adaptation.md §3.5).
+## `caps|` M packet.
 ##
 ## *Claims.*
 ##
