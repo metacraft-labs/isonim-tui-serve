@@ -2,6 +2,14 @@
   description = "isonim-tui-serve - WebSocket bridge for the M26 packet driver in isonim-tui";
 
   inputs = {
+    # The MCL standard hook set (`mcl-standard-hooks`), read from
+    # devops-modules' `git-hooks/standard-hooks.nix` at a pinned commit. A
+    # source-only input, so pinning the hook set moves neither nixpkgs nor any
+    # other input `nixos-modules` provides.
+    standard-hooks-src = {
+      url = "github:metacraft-labs/devops-modules/a69415adff173f1a1649f3e27360fe10c53af3c8";
+      flake = false;
+    };
     nixos-modules.url = "github:metacraft-labs/devops-modules";
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
     flake-parts.follows = "nixos-modules/flake-parts";
@@ -81,18 +89,34 @@
             fi
             unset _own_repo_root
           '';
+          # The named standard set, adopted by name rather than by copying its
+          # members: a member added upstream reaches this repository with the
+          # next bump of `standard-hooks-src`. The repository's own checks are
+          # merged on top. tests/test_flake_adopts_standard_hooks.sh
+          standardHooks = import (inputs.standard-hooks-src + "/git-hooks/standard-hooks.nix") {
+            inherit pkgs;
+            lib = pkgs.lib;
+            src = inputs.standard-hooks-src;
+          };
           preCommit = git-hooks.lib.${system}.run {
             src = ./.;
-            hooks = {
-              check-added-large-files = {
-                enable = true;
-                args = [ "--maxkb=1200" ];
-              };
+            hooks = standardHooks // {
               check-merge-conflicts.enable = true;
               lint = {
                 enable = true;
                 name = "just lint";
                 entry = "just lint";
+                # The hook runs in the `checks` sandbox, where nothing from the
+                # dev shell is on PATH: every tool the recipe calls is listed.
+                extraPackages = with pkgs; [
+                  bash
+                  coreutils
+                  git
+                  just
+                  markdownlint-cli2
+                  nim
+                  nixfmt-rfc-style
+                ];
                 language = "system";
                 pass_filenames = false;
               };

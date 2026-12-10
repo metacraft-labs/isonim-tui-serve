@@ -1,4 +1,4 @@
-import { defineConfig, devices } from '@playwright/test';
+import { defineConfig, devices } from "@playwright/test";
 
 /**
  * Playwright config for isonim-tui-serve.
@@ -13,15 +13,15 @@ import { defineConfig, devices } from '@playwright/test';
  * from the ephemeral port chosen at startup.
  */
 export default defineConfig({
-  testDir: '.',
+  testDir: ".",
   testMatch: /.*\.spec\.ts$/,
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: 0,
   workers: 1,
   reporter: [
-    ['list'],
-    ['html', { outputFolder: 'playwright-report', open: 'never' }],
+    ["list"],
+    ["html", { outputFolder: "playwright-report", open: "never" }],
   ],
   timeout: 60_000,
   expect: {
@@ -29,15 +29,15 @@ export default defineConfig({
   },
   use: {
     headless: true,
-    trace: 'retain-on-failure',
-    video: 'retain-on-failure',
-    screenshot: 'only-on-failure',
+    trace: "retain-on-failure",
+    video: "retain-on-failure",
+    screenshot: "only-on-failure",
   },
   projects: [
     {
-      name: 'chromium',
+      name: "chromium",
       use: {
-        ...devices['Desktop Chrome'],
+        ...devices["Desktop Chrome"],
         // Allow overriding the Chromium binary so the suite works on
         // NixOS (where Playwright's bundled Chrome refuses to start
         // due to glibc/loader assumptions). Set

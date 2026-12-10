@@ -62,7 +62,7 @@
 # wires through git-hooks.nix is NOT installed on commit; it runs wherever the
 # flake's `checks` output is evaluated (`nix flake check`).
 
-minimum_pre_commit_version: '3.0.0'
+minimum_pre_commit_version: "3.0.0"
 
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
@@ -71,7 +71,7 @@ repos:
       # 1024 KB passed explicitly because UPSTREAM'S DEFAULT IS 500 KB; dropping
       # the argument silently halves the ceiling.
       - id: check-added-large-files
-        args: ['--maxkb=1024']
+        args: ["--maxkb=1024"]
 
   - repo: https://github.com/metacraft-labs/devops-modules
     # Pinned to a sha, never to a branch: a hook set that changes under a repo

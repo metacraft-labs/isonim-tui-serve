@@ -20,29 +20,29 @@
  * Real-stack: real Chromium, real WebSocket, real bridge process,
  * real subprocess fixture. No mocks anywhere.
  */
-import { test, expect, type Page } from '@playwright/test';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createServer } from 'node:net';
-import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { test, expect, type Page } from "@playwright/test";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createServer } from "node:net";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 
-const repoRoot = resolve(__dirname, '..', '..');
-const serveBin = resolve(repoRoot, 'test-logs', 'isonim_tui_serve');
-const fixtureBin = resolve(repoRoot, 'tests', 'echo_packet_app');
-const staticDir = resolve(repoRoot, 'static');
+const repoRoot = resolve(__dirname, "..", "..");
+const serveBin = resolve(repoRoot, "test-logs", "isonim_tui_serve");
+const fixtureBin = resolve(repoRoot, "tests", "echo_packet_app");
+const staticDir = resolve(repoRoot, "static");
 
 function pickFreePort(): Promise<number> {
   return new Promise((resolveP, rejectP) => {
     const srv = createServer();
     srv.unref();
-    srv.on('error', rejectP);
-    srv.listen(0, '127.0.0.1', () => {
+    srv.on("error", rejectP);
+    srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
-      if (addr && typeof addr === 'object') {
+      if (addr && typeof addr === "object") {
         const port = addr.port;
         srv.close(() => resolveP(port));
       } else {
-        rejectP(new Error('listen() returned non-object address'));
+        rejectP(new Error("listen() returned non-object address"));
       }
     });
   });
@@ -52,17 +52,19 @@ function waitForHttp(port: number, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   return new Promise((resolveP, rejectP) => {
     const tick = () => {
-      const sock = new (require('node:net').Socket)();
+      const sock = new (require("node:net").Socket)();
       const onErr = () => {
         sock.destroy();
         if (Date.now() > deadline) {
-          rejectP(new Error(`server on :${port} did not come up in ${timeoutMs}ms`));
+          rejectP(
+            new Error(`server on :${port} did not come up in ${timeoutMs}ms`),
+          );
         } else {
           setTimeout(tick, 100);
         }
       };
-      sock.once('error', onErr);
-      sock.connect(port, '127.0.0.1', () => {
+      sock.once("error", onErr);
+      sock.connect(port, "127.0.0.1", () => {
         sock.end();
         resolveP();
       });
@@ -80,26 +82,26 @@ interface Bridge {
 async function startBridge(): Promise<Bridge> {
   if (!existsSync(serveBin)) {
     throw new Error(
-      `bridge binary not found at ${serveBin}; run \`just build\` first to compile it`
+      `bridge binary not found at ${serveBin}; run \`just build\` first to compile it`,
     );
   }
   if (!existsSync(fixtureBin)) {
     throw new Error(
-      `echo_packet_app fixture not found at ${fixtureBin}; run \`just build\` first to compile it`
+      `echo_packet_app fixture not found at ${fixtureBin}; run \`just build\` first to compile it`,
     );
   }
   const port = await pickFreePort();
   const proc = spawn(
     serveBin,
-    ['--port', String(port), '--static', staticDir, '--app', fixtureBin],
-    { stdio: ['ignore', 'pipe', 'pipe'] }
+    ["--port", String(port), "--static", staticDir, "--app", fixtureBin],
+    { stdio: ["ignore", "pipe", "pipe"] },
   );
-  const bridge: Bridge = { port, proc, stderr: '' };
-  proc.stderr.on('data', (d: Buffer) => {
-    bridge.stderr += d.toString('utf-8');
+  const bridge: Bridge = { port, proc, stderr: "" };
+  proc.stderr.on("data", (d: Buffer) => {
+    bridge.stderr += d.toString("utf-8");
   });
   // Surface unexpected exits early.
-  proc.on('exit', (code, sig) => {
+  proc.on("exit", (code, sig) => {
     bridge.stderr += `\n[bridge exited code=${code} sig=${sig}]\n`;
   });
   await waitForHttp(port, 10_000);
@@ -108,12 +110,18 @@ async function startBridge(): Promise<Bridge> {
 
 async function stopBridge(b: Bridge): Promise<void> {
   if (b.proc.exitCode === null && b.proc.signalCode === null) {
-    b.proc.kill('SIGTERM');
+    b.proc.kill("SIGTERM");
     await new Promise<void>((r) => {
       const t = setTimeout(() => {
-        try { b.proc.kill('SIGKILL'); } catch {} r();
+        try {
+          b.proc.kill("SIGKILL");
+        } catch {}
+        r();
       }, 2000);
-      b.proc.on('exit', () => { clearTimeout(t); r(); });
+      b.proc.on("exit", () => {
+        clearTimeout(t);
+        r();
+      });
     });
   }
 }
@@ -123,20 +131,20 @@ async function readTerminalText(page: Page): Promise<string> {
   // `term` on window in the test bootstrap (see fixturePage below).
   return await page.evaluate(() => {
     const t = (window as any).__ttyTerm;
-    if (!t) return '';
+    if (!t) return "";
     const buf = t.buffer.active;
-    let out = '';
+    let out = "";
     for (let row = 0; row < buf.length; row++) {
       const line = buf.getLine(row);
       if (!line) continue;
       const s = line.translateToString(true);
-      if (s.length > 0) out += s + '\n';
+      if (s.length > 0) out += s + "\n";
     }
     return out;
   });
 }
 
-test.describe('isonim-tui-serve: browser e2e', () => {
+test.describe("isonim-tui-serve: browser e2e", () => {
   let bridge: Bridge | null = null;
 
   test.beforeEach(async () => {
@@ -150,26 +158,26 @@ test.describe('isonim-tui-serve: browser e2e', () => {
     }
   });
 
-  test('test_serve_browser_e2e', async ({ page }) => {
-    if (!bridge) throw new Error('bridge not started');
+  test("test_serve_browser_e2e", async ({ page }) => {
+    if (!bridge) throw new Error("bridge not started");
     const url = `http://127.0.0.1:${bridge.port}/`;
 
     // Capture browser console — failed CDN loads or websocket errors
     // here are the most common cause of false negatives.
     const consoleMsgs: string[] = [];
-    page.on('console', (m) => consoleMsgs.push(`[${m.type()}] ${m.text()}`));
-    page.on('pageerror', (e) => consoleMsgs.push(`[pageerror] ${e.message}`));
+    page.on("console", (m) => consoleMsgs.push(`[${m.type()}] ${m.text()}`));
+    page.on("pageerror", (e) => consoleMsgs.push(`[pageerror] ${e.message}`));
 
-    await page.goto(url, { waitUntil: 'load' });
+    await page.goto(url, { waitUntil: "load" });
 
     // Wait for xterm.js to mount and the websocket to connect.
     await page.waitForFunction(
       () => {
-        const s = document.getElementById('status');
-        return !!s && s.textContent === 'connected';
+        const s = document.getElementById("status");
+        return !!s && s.textContent === "connected";
       },
       undefined,
-      { timeout: 20_000 }
+      { timeout: 20_000 },
     );
 
     // xterm.js sizes its screen from a measured character cell. In a browser
@@ -177,10 +185,10 @@ test.describe('isonim-tui-serve: browser e2e', () => {
     // nothing, a click on it never focuses xterm's input, and the keystroke
     // typed below is lost. Fail here with that diagnosis instead of as a
     // missing echo after the poll timeout.
-    const screen = await page.locator('.xterm-screen').boundingBox();
+    const screen = await page.locator(".xterm-screen").boundingBox();
     expect(
       screen?.width ?? 0,
-      'xterm.js laid the terminal out at zero width: the browser has no usable font'
+      "xterm.js laid the terminal out at zero width: the browser has no usable font",
     ).toBeGreaterThan(0);
 
     // Expose the Terminal instance for buffer inspection. The page
@@ -211,13 +219,13 @@ test.describe('isonim-tui-serve: browser e2e', () => {
       // so we open our OWN parallel WebSocket. The bridge spawns one
       // echo subprocess per connection, so this is independent.
       const ws2 = new origWS(
-        (location.protocol === 'https:' ? 'wss://' : 'ws://') +
+        (location.protocol === "https:" ? "wss://" : "ws://") +
           location.host +
-          '/'
+          "/",
       );
-      ws2.binaryType = 'arraybuffer';
+      ws2.binaryType = "arraybuffer";
       w.__sniffWS = ws2;
-      ws2.addEventListener('message', (e: MessageEvent) => {
+      ws2.addEventListener("message", (e: MessageEvent) => {
         if (e.data instanceof ArrayBuffer) {
           const chunk = new Uint8Array(e.data);
           const next = new Uint8Array(w.__rxBuffer.length + chunk.length);
@@ -227,11 +235,11 @@ test.describe('isonim-tui-serve: browser e2e', () => {
         }
       });
       // Send a known P-paste packet through the sniffer connection.
-      ws2.addEventListener('open', () => {
+      ws2.addEventListener("open", () => {
         const enc = new TextEncoder();
-        const payload = enc.encode('paste|hi');
+        const payload = enc.encode("paste|hi");
         const buf = new Uint8Array(5 + payload.length);
-        buf[0] = 'P'.charCodeAt(0);
+        buf[0] = "P".charCodeAt(0);
         const n = payload.length;
         buf[1] = (n >>> 24) & 0xff;
         buf[2] = (n >>> 16) & 0xff;
@@ -249,8 +257,7 @@ test.describe('isonim-tui-serve: browser e2e', () => {
         const w = window as any;
         const buf: Uint8Array = w.__rxBuffer;
         if (!buf || buf.length < 5) return null;
-        const n =
-          (buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4];
+        const n = (buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4];
         if (buf.length < 5 + n) return null;
         const kind = String.fromCharCode(buf[0]);
         const dec = new TextDecoder();
@@ -258,20 +265,20 @@ test.describe('isonim-tui-serve: browser e2e', () => {
         return { kind, payload };
       },
       undefined,
-      { timeout: 15_000 }
+      { timeout: 15_000 },
     );
     const got = await packet.jsonValue();
 
     // The fixture echoes `paste|hi` back as `echo:paste|hi` in a D
     // packet — that's the round-trip we care about.
-    expect(got.kind).toBe('D');
-    expect(got.payload).toBe('echo:paste|hi');
+    expect(got.kind).toBe("D");
+    expect(got.payload).toBe("echo:paste|hi");
 
     // Now exercise the *primary* path: type into the xterm terminal
     // (which uses the page's original WebSocket). We focus the
     // terminal first, then dispatch keystrokes via Playwright.
-    await page.click('#terminal');
-    await page.keyboard.type('y');
+    await page.click("#terminal");
+    await page.keyboard.type("y");
 
     // Wait until the rendered terminal buffer contains the echoed
     // payload from the fixture's D-packet response. The page's
@@ -283,9 +290,9 @@ test.describe('isonim-tui-serve: browser e2e', () => {
       .poll(async () => await readTerminalText(page), {
         timeout: 15_000,
         message:
-          'expected echoed `paste|y` payload to appear in the rendered terminal',
+          "expected echoed `paste|y` payload to appear in the rendered terminal",
       })
-      .toContain('paste|y');
+      .toContain("paste|y");
 
     // The page's FIRST packet declared the client (`caps|…`, §3.5 of
     // CodeTracer-TUI-Terminal-Adaptation.md): the fixture decoded it with the
@@ -295,18 +302,18 @@ test.describe('isonim-tui-serve: browser e2e', () => {
     const text = await readTerminalText(page);
     const m = /caps:(webgl|canvas|dom),(6|11),(true|false)/.exec(text);
     expect(m, `no caps answer in the terminal:\n${text}`).not.toBeNull();
-    expect(text.indexOf('caps:')).toBeLessThan(text.indexOf('paste|y'));
-    expect(m![2]).toBe('11');
+    expect(text.indexOf("caps:")).toBeLessThan(text.indexOf("paste|y"));
+    expect(m![2]).toBe("11");
     const declared = JSON.parse(
-      (await page.evaluate(() => (window as any).__ttyCaps as string)).slice(5)
+      (await page.evaluate(() => (window as any).__ttyCaps as string)).slice(5),
     );
-    expect(declared.xtermJs).toBe('5.3.0');
-    expect(declared.customGlyphs).toBe(declared.renderer !== 'dom');
+    expect(declared.xtermJs).toBe("5.3.0");
+    expect(declared.customGlyphs).toBe(declared.renderer !== "dom");
     expect(m![1]).toBe(declared.renderer);
-    expect(['webgl', 'canvas']).toContain(declared.renderer);
+    expect(["webgl", "canvas"]).toContain(declared.renderer);
 
     if (consoleMsgs.length > 0) {
-      console.log('browser console output:\n' + consoleMsgs.join('\n'));
+      console.log("browser console output:\n" + consoleMsgs.join("\n"));
     }
   });
 });

@@ -133,21 +133,19 @@ lint-nim:
 lint-nix:
     nixfmt --check flake.nix
 
+# Run through the recipe shell (`set shell`), not a `#!/usr/bin/env` shebang:
+# the lint hook runs this recipe in the `nix flake check` sandbox, which has no
+# /usr/bin/env.
 lint-markdown:
-    #!/usr/bin/env bash
-    set -euo pipefail
     command -v markdownlint-cli2 >/dev/null
-    inventory=$(mktemp)
-    trap 'rm -f "$inventory"' EXIT
-    git ls-files -z -- '*.md' > "$inventory"
-    documents=()
-    while IFS= read -r -d '' document; do
-      documents+=("$document")
-    done < "$inventory"
-    if (( ${#documents[@]} == 0 )); then
-      echo "No tracked Markdown documents" >&2
-      exit 1
-    fi
+    documents=(); \
+    while IFS= read -r -d '' document; do \
+      documents+=("$document"); \
+    done < <(git ls-files -z -- '*.md'); \
+    if (( ${#documents[@]} == 0 )); then \
+      echo "No tracked Markdown documents" >&2; \
+      exit 1; \
+    fi; \
     markdownlint-cli2 "${documents[@]}"
 
 format: format-nim format-nix
@@ -178,6 +176,13 @@ clean:
 # Runs `nix develop`, so it is not part of the in-shell test recipes.
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
+
+# The flake's hook set (`checks.<system>.pre-commit`) is the named mcl standard
+# set pinned in flake.lock plus check-merge-conflicts and `just lint`, and the
+# lint hook's sandbox carries the tools the recipe runs. Evaluates the flake,
+# so it is not part of the in-shell test recipes.
+test-hooks:
+    bash tests/test_flake_adopts_standard_hooks.sh
 
 # The gate for the `{{rq}}` bridge: every bridged recipe above takes a lease
 # for each heavy command, and two sessions at once stay inside one budget

@@ -1,0 +1,19 @@
+# Checked on every commit by `editorconfig-checker`, a member of the MCL
+# standard hook set (see flake.nix). The rules state what the tracked files
+# already do; none of them asks for a reformat.
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+# Space-indented languages. Shell scripts and .envrc are left to shfmt's own
+# choice (tabs in scripts/install-git-hooks.sh), so no indent style is imposed
+# on them here.
+[*.{nim,nims,nimble,nix,yml,yaml,md,ts,json,html,just}]
+indent_style = space
+
+[Justfile]
+indent_style = space
