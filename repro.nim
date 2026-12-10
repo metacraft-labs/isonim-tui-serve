@@ -22,8 +22,10 @@
 ## toolchain floor — there is no ``uses: "<sibling>"`` edge and the lock is
 ## self-only.
 ##
-## A Mode 1 / Mode 3 hybrid (per
-## ``reprobuild-specs/Three-Mode-Convention-System.md``) modelled on the
+## A Mode 1 / Mode 3 hybrid of Reprobuild's project conventions (Mode 1:
+## the directory layout is the manifest; Mode 3: a small curated
+## ``repro.nim`` declares the package and its dependency graph and leaves
+## the rest to convention), modelled on the
 ## canonical ``runquota/repro.nim`` and the just-landed
 ## ``nim-pty/repro.nim`` / ``nim-libvterm/repro.nim`` /
 ## ``nim-stackable-hooks/repro.nim`` leaf recipes:
@@ -37,12 +39,11 @@
 ##   submodules under ``src/isonim_tui_serve/`` are importable too.
 ## * Emits, per runnable test file under ``tests/``, a BUILD edge
 ##   (``buildNimUnittest.build``) that compiles ``build/test-bin/<stem>`` and
-##   an EXECUTE edge (``edge.testBinary.run``) that runs it — the two-edge
-##   test template from ``reprobuild-specs/Package-Model.md`` §"The test
-##   template". BUILD halves collect into ``test-builds``; EXECUTE halves
-##   collect into ``test`` so ``repro build test`` / ``repro test``
-##   materialise the runnable closure (each execute edge transitively
-##   depends on its build edge).
+##   an EXECUTE edge (``edge.testBinary.run``) that runs it — Reprobuild's
+##   two-edge test template. BUILD halves collect into ``test-builds``;
+##   EXECUTE halves collect into ``test`` so ``repro build test`` /
+##   ``repro test`` materialise the runnable closure (each execute edge
+##   transitively depends on its build edge).
 ##
 ## **Module search path + compile flags.** The ``Justfile`` supplies
 ## ``--path:src --path:tests`` on every ``nim c``. ``--path:src`` is
@@ -124,6 +125,10 @@
 ##     checkout's own sources and Markdown at run time (declared on its
 ##     execute edge as ``runtimeInputs``), opens no socket and starts no
 ##     child. No OS gate; unpooled.
+##   * ``test_no_private_spec_citations`` — the public-citation gate. It
+##     reads every text file of the checkout at run time (CI configuration
+##     under ``.github/`` included, all declared as ``runtimeInputs``),
+##     opens no socket and starts no child. No OS gate; unpooled.
 ##   * ``test_serve_caps_declaration`` — the client's capability declaration:
 ##     the ``caps|`` codec, and the declaration delivered through the real
 ##     bridge to the ``echo_packet_app`` fixture on every connection. It
@@ -247,6 +252,16 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
     runtimeInputs: @["src", "tests", "static", "scripts", "README.md",
                      "AGENTS.md", "config.nims", "isonim_tui_serve.nimble",
                      "repro.nim"]),
+  # The public-citation gate: reads every text file of the checkout at run
+  # time (no socket, no child). No OS gate. Run in parallel.
+  ServeTestSpec(source: "tests/test_no_private_spec_citations.nim",
+    binary: "build/test-bin/test_no_private_spec_citations", pool: "",
+    runtimeInputs: @["src", "tests", "static", "scripts", ".github",
+                     ".agents", ".envrc", ".gitignore",
+                     ".pre-commit-config.yaml", "README.md", "AGENTS.md",
+                     "Justfile", "runquota.just", "LICENSE", "config.nims",
+                     "flake.nix", "flake.lock", "isonim_tui_serve.nimble",
+                     "repro.nim", "repro.lock"]),
 ]
 
 package isonim_tui_serve:
@@ -276,11 +291,11 @@ package isonim_tui_serve:
   library isonim_tui_serve
 
   build:
-    # Two-edge test template (Package-Model.md §"The test template"): one
-    # compile BUILD edge + one EXECUTE edge per runnable test file and per
-    # profile. BUILD halves collect into ``test-builds`` (compile
-    # verification); EXECUTE halves collect into ``test`` so ``repro test`` /
-    # ``repro build test`` materialise the runnable closure.
+    # Two-edge test template: one compile BUILD edge + one EXECUTE edge per
+    # runnable test file and per profile. BUILD halves collect into
+    # ``test-builds`` (compile verification); EXECUTE halves collect into
+    # ``test`` so ``repro test`` / ``repro build test`` materialise the
+    # runnable closure.
     #
     # ``paths = @["src", "tests"]`` supplies ``--path:src --path:tests`` (the
     # ``Justfile`` bakes both in). ``src`` is an ``extraInput`` so the whole
