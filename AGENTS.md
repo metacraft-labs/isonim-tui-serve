@@ -200,7 +200,15 @@ still reads `0`.
 
 ## Specs
 
-The authoritative spec for this library is the M26 entry in
-`Front-Ends/IsoNim/isonim-tui.milestones.org` in the
-`codetracer-specs` repo. Repo-level conformance is governed by
-`metacraft-specs/policies/repo-requirements.md`.
+This document is the library's specification: the packet wire shape, the
+bridge's child-process contract, the bind and authentication policy and the
+embedding API described above are what the suites under `tests/` hold it to.
+The packet format is the one isonim-tui's packet driver
+(`isonim_tui/drivers/web_driver.nim`) speaks; `packet.nim` re-implements it
+rather than importing it. The repository's own conventions (the `just`
+recipes, the Reprobuild graph in `repro.nim`, the lint and format gates) are
+those listed under [Commands](#commands).
+
+This repository is public, so its files cite no private specification:
+background a reader needs is stated here, or linked from a public source.
+`tests/test_no_private_spec_citations.nim` enforces that.

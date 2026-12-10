@@ -4,13 +4,13 @@ name: CI (reprobuild)
 # deterministic dev env through reprobuild instead of `nix develop` or
 # `env.ps1`. Runs alongside the existing `ci.yml` (`nix`) and any
 # `windows-build.yml` (`windows-diy`) entries so regressions in either
-# of the older paths still gate merges — see
-# `codetracer-specs/Repo-Requirements.md` §2.9 and
-# `metacraft-dev-guidelines/policies/ci-shared-dev-env.md` §4 for the
-# rollout shape.
+# of the older paths still gate merges. That is the rollout shape: the
+# dev-env flavors are tested in parallel in the CI matrix, and an older
+# flavor leaves the matrix (and only then the repository) once reprobuild
+# is the documented dev path on the platforms it covered.
 #
 # The `setup-dev-env` composite action accepts `env-flavor: reprobuild`
-# (target state per the policy). When the action's reprobuild branch
+# (the target state of that rollout). When the action's reprobuild branch
 # lands, this workflow exercises it end-to-end on every supported
 # host without any other repo-side change.
 

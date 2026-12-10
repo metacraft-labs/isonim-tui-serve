@@ -1,2 +1,3 @@
-# Cross-repo siblings cloned by setup-dev-env at workspace-lock-pinned
-# revisions (see codetracer-specs/Testing/Cross-Repo-CI-Integration.md).
+# Cross-repo siblings cloned by setup-dev-env, one repository name per line,
+# each next to this checkout. The list pins no revision: each sibling is
+# cloned at the revision this commit's `repro.lock` pins.
