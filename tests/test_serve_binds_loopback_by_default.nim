@@ -358,3 +358,22 @@ suite "isonim-tui-serve: binds loopback by default":
     for a in ["", "0.0.0.0", "::", "192.168.1.10", "10.0.0.1",
               "128.0.0.1", "::2", "example.com", "localhost.example.com"]:
       check not isLoopbackAddress(a)
+
+  test "test_serve_listen_is_idempotent_and_reports_config_before":
+    ## Before `listen`, `boundAddress` and `boundPort` report the config. A
+    ## second `listen` is a no-op: the port a caller already reported does
+    ## not silently become a different one.
+    when defined(windows):
+      skip()
+    else:
+      let server = newServer(ServeConfig(port: Port(0), address: "localhost"))
+      check server.boundAddress() == "localhost"
+      check server.boundPort() == Port(0)
+      server.listen()
+      let first = server.boundPort()
+      check int(first) != 0
+      check server.boundAddress() == "127.0.0.1"
+      server.listen()
+      check server.boundPort() == first
+      server.close()
+      check portIsFree(first, "127.0.0.1")
