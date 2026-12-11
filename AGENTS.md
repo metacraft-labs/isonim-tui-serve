@@ -9,6 +9,15 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
 
 - Hand-rolled RFC 6455 WebSocket framing
   (`src/isonim_tui_serve/wsframe.nim`).
+- **A bounded frame length.** The decoder reads a frame's length as
+  the unsigned integer RFC 6455 §5.2 defines and accepts at most
+  `MaxWsFramePayload`, 1 MiB (1,048,576 bytes), per frame. A frame
+  whose header announces more, or whose 64-bit length has its most
+  significant bit set, is refused from the header alone, before any
+  of its payload is buffered: the frames before it are still
+  forwarded, the bridge sends a Close frame with status 1009
+  (message too big) and ends that connection, and goes on serving
+  the others.
 - Self-contained packet codec (`src/isonim_tui_serve/packet.nim`) —
   the same `D`/`M`/`P` 1-byte-type + 4-byte-BE-length wire shape
   that `isonim-tui/drivers/web_driver.nim` speaks.
@@ -137,12 +146,14 @@ tests/
   test_serve_packet_bridge.nim        # spawn server, websocket client,
                                      # real subprocess
   test_serve_bridge_child_io.nim      # stream integrity, stderr drain,
-                                     # reaping, bind(0)
+                                     # reaping, bind(0), refused
+                                     # frame lengths
   test_serve_binds_loopback_by_default.nim
                                      # loopback default, non-loopback
                                      # refusal, authCheck, CLI
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
-  test_serve_wsframe_round_trip.nim   # ws codec round-trip (no I/O)
+  test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
+                                     # length bounds (no I/O)
   test_serve_element_tree_roundtrip.nim
                                      # element-tree body codec (no I/O)
   test_serve_select_story_roundtrip.nim

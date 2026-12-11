@@ -24,6 +24,8 @@
 ##      browser connection.
 ##   4. `listen` / `boundPort` make `Port(0)` usable, and `staticFiles`
 ##      shadows `staticDir`.
+##   5. **A refused frame length ends only its own connection** — a Close
+##      frame with 1009, the app reaped — and the server keeps serving.
 ##
 ## *Not timing-dependent.* Every verdict is a count or a state, never a
 ## deadline: claim 1 asserts *exactly* the packets sent came back, in order;
@@ -819,3 +821,94 @@ suite "isonim-tui-serve: HTTP handshake, static files and connection end":
                      (PacketTypeDisplay, "echo:after|")]
       server.close()
       pumpDispatcher(200)
+
+# ---------------------------------------------------------------------------
+# Refused frame lengths. A frame whose header announces a payload over
+# `MaxWsFramePayload`, or a 64-bit length with its most significant bit set,
+# ends ITS connection with a Close frame carrying 1009 (message too big). It
+# must not end the server: before the bound, the top-bit length was read as a
+# negative `int` and the exception it caused left the bridge process.
+# ---------------------------------------------------------------------------
+
+proc lengthHeader(len64: uint64): string =
+  ## A masked binary frame header with a 64-bit length field, sent without
+  ## any payload.
+  result = "\x82\xFF"
+  for shift in countdown(7, 0):
+    result.add char((len64 shr (shift * 8)) and 0xFF)
+  result.add "\x01\x02\x03\x04"
+
+proc framesUntilClosed(sock: AsyncSocket):
+    Future[(seq[WsMessage], bool)] {.async.} =
+  ## Every frame the server sends until it closes `sock`, and whether it did
+  ## close it (EOF) within the idle bound.
+  let fd = AsyncFD(getFd(sock))
+  var dec = initWsFrameDecoder()
+  var frames: seq[WsMessage] = @[]
+  while true:
+    let pending = recvSome(fd, 65536)
+    if not await withTimeout(pending, IdleTimeoutMs):
+      pending.callback = proc () = discard
+      return (frames, false)
+    let chunk = pending.read()
+    if chunk.len == 0:
+      return (frames, true)
+    dec.feed(chunk)
+    while true:
+      let m = dec.popMessage()
+      if not m.complete: break
+      frames.add m
+
+proc refusedFrameFlow(port: int; header: string):
+    Future[(string, seq[WsMessage], bool)] {.async.} =
+  ## Ask the child for its pid, then send `header`, whose length the bridge
+  ## must refuse. Returns the pid answer, every frame the server sent after
+  ## the header, and whether the server closed the connection.
+  let sock = await connectWs(port)
+  await sendPacket(sock, PacketTypeMeta, "pid")
+  let got = await collectPayloads(sock, 1)
+  await sock.send(header)
+  let (frames, closed) = await framesUntilClosed(sock)
+  sock.close()
+  let answer = if got.len == 1: got[0] else: ""
+  return (answer, frames, closed)
+
+template checkRefusedWith1009(len64: uint64) =
+  ## The connection that sent the header gets exactly one frame back, a Close
+  ## frame carrying 1009, and is closed; its app is reaped; and the server
+  ## still serves the next connection (the control). A template, so that its
+  ## `check`s fail the `test` it is expanded in.
+  let server = startServer(ServeConfig(
+    port: Port(0), address: "127.0.0.1", staticDir: ".",
+    launchApp: makeLauncher(fixturePath(), mergeStderr = false)))
+  let port = int(server.boundPort())
+  let (answer, frames, closed) = waitFor refusedFrameFlow(port,
+                                                         lengthHeader(len64))
+  require answer.startsWith("pid:")
+  check frames.len == 1
+  if frames.len == 1:
+    check frames[0].opcode == wsOpClose
+    check frames[0].payload == "\x03\xF1"  # 1009, big-endian
+  check closed
+  check waitGone(parseInt(answer[4 ..^ 1])) == '-'
+  check waitFor(streamFlow(port, 1)) == @["echo:seq0|"]
+  server.close()
+  pumpDispatcher(200)
+
+suite "isonim-tui-serve: refused frame lengths":
+
+  test "test_serve_bridge_refuses_a_top_bit_length_with_1009":
+    ## The 127-length frame whose 64-bit length has its top bit set — one
+    ## frame that used to end the whole server process.
+    when defined(windows):
+      skip()
+    else:
+      checkRefusedWith1009(0x8000_0000_0000_0000'u64)
+
+  test "test_serve_bridge_refuses_a_frame_over_the_maximum_with_1009":
+    ## One byte over `MaxWsFramePayload`: refused from the header, so the
+    ## bridge never waits for, or buffers, the payload it announces.
+    when defined(windows):
+      skip()
+    else:
+      checkRefusedWith1009(uint64(MaxWsFramePayload) + 1)

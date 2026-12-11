@@ -9,6 +9,10 @@
 ##     are *not* supported — the test client and the reference HTML
 ##     send each packet as a single frame, which is plenty for the
 ##     bridge use-case.
+##   * A bounded frame length: a frame whose payload length is over
+##     `MaxWsFramePayload` (1 MiB), or whose 64-bit length has its most
+##     significant bit set, is refused from its header alone and the
+##     decoder reports close code 1009 (`closeCode`).
 ##
 ## Hand-rolled because:
 ##
@@ -20,6 +24,25 @@
 ##
 ## *No threads, no mocks.* Pure functions over `string` + a single
 ## stream-state object.
+
+const
+  MaxWsFramePayload* = 1024 * 1024
+    ## The largest frame payload `WsFrameDecoder` accepts: 1 MiB
+    ## (1,048,576 bytes). The bridge receives one packet per frame from the
+    ## browser — keystrokes, mouse reports, a paste, the `caps|` declaration
+    ## — so a legitimate frame is far smaller. A frame that announces more is
+    ## refused as soon as its length field has arrived, before any of its
+    ## payload is buffered: the decoder holds at most one frame, so this
+    ## bounds what one connection can make the bridge keep in memory.
+
+  WsCloseMessageTooBig* = 1009
+    ## RFC 6455 §7.4.1 status code 1009, "message too big": the close code
+    ## `WsFrameDecoder.closeCode` reports for a refused frame, and the one
+    ## the bridge closes that connection with.
+
+  WsLengthMsb = 1'u64 shl 63
+    ## RFC 6455 §5.2: the most significant bit of a 64-bit payload length
+    ## MUST be 0.
 
 type
   WsOpcode* = enum
@@ -38,9 +61,11 @@ type
   WsFrameDecoder* = object
     buf: string
     queue: seq[WsMessage]
+    refusedWith: int
+      ## `0`, or the close code of the frame that ended the stream.
 
 proc initWsFrameDecoder*(): WsFrameDecoder =
-  WsFrameDecoder(buf: "", queue: @[])
+  WsFrameDecoder(buf: "", queue: @[], refusedWith: 0)
 
 # ---------------------------------------------------------------------------
 # Encode (server → client; no mask)
@@ -70,6 +95,11 @@ proc encodeWsBinaryFrame*(payload: string): string {.inline.} =
 
 proc encodeWsTextFrame*(payload: string): string {.inline.} =
   encodeWsFrame(wsOpText, payload)
+
+proc encodeWsCloseFrame*(code: int): string =
+  ## A server Close frame whose payload is the two-byte, big-endian status
+  ## `code` (RFC 6455 §5.5.1), with no reason text.
+  encodeWsFrame(wsOpClose, char((code shr 8) and 0xFF) & char(code and 0xFF))
 
 # ---------------------------------------------------------------------------
 # Encode (client → server; with mask) — used by the test
@@ -105,61 +135,101 @@ proc encodeWsClientFrame*(opcode: WsOpcode; payload: string;
 # Decode (client → server; mask required)
 # ---------------------------------------------------------------------------
 
+type
+  FrameParse = enum
+    fpIncomplete  ## the buffer does not hold the whole frame yet
+    fpFrame       ## one frame parsed
+    fpTooBig      ## the header announces a payload length that is refused
+
 proc tryParseFrame(buf: string; off: var int;
-                   out_msg: var WsMessage): bool =
+                   out_msg: var WsMessage): FrameParse =
   ## Try to parse one full frame starting at `buf[off]`. On success,
-  ## advance `off` to the byte after the frame and fill `out_msg`.
-  ## Returns false (and leaves `off` untouched) if the buffer doesn't
-  ## yet hold a complete frame.
+  ## advance `off` to the byte after the frame, fill `out_msg` and return
+  ## `fpFrame`. Returns `fpIncomplete` (and leaves `off` untouched) if the
+  ## buffer doesn't yet hold a complete frame, and `fpTooBig` as soon as the
+  ## length field shows a payload over `MaxWsFramePayload` or with the most
+  ## significant bit of a 64-bit length set — without waiting for the mask
+  ## key or the payload.
   let start = off
-  if buf.len - start < 2: return false
+  if buf.len - start < 2: return fpIncomplete
   let b0 = uint8(buf[start])
   let b1 = uint8(buf[start + 1])
   let opcode = WsOpcode(int(b0 and 0x0F))
   let masked = (b1 and 0x80) != 0
-  var lenField = int(b1 and 0x7F)
+  let lenField = b1 and 0x7F
   var headerLen = 2
-  var payloadLen = lenField
+  # The length is the UNSIGNED integer of RFC 6455 §5.2, so it is read into a
+  # `uint64` and bounded before it becomes an `int`. Read into an `int`, a
+  # 64-bit length with its top bit set came out negative, passed every
+  # "has the whole frame arrived?" comparison and reached `newString`, which
+  # raised; the exception left the async handlers and ended the whole bridge
+  # process, not only the connection that sent the frame.
+  var payloadLen64 = uint64(lenField)
   if lenField == 126:
-    if buf.len - start < headerLen + 2: return false
-    payloadLen = (int(uint8(buf[start + 2])) shl 8) or
-                 int(uint8(buf[start + 3]))
+    if buf.len - start < headerLen + 2: return fpIncomplete
+    payloadLen64 = (uint64(uint8(buf[start + 2])) shl 8) or
+                   uint64(uint8(buf[start + 3]))
     headerLen += 2
   elif lenField == 127:
-    if buf.len - start < headerLen + 8: return false
-    payloadLen = 0
+    if buf.len - start < headerLen + 8: return fpIncomplete
+    payloadLen64 = 0
     for i in 0 ..< 8:
-      payloadLen = (payloadLen shl 8) or int(uint8(buf[start + 2 + i]))
+      payloadLen64 = (payloadLen64 shl 8) or uint64(uint8(buf[start + 2 + i]))
     headerLen += 8
+  if (payloadLen64 and WsLengthMsb) != 0 or
+     payloadLen64 > uint64(MaxWsFramePayload):
+    return fpTooBig
+  let payloadLen = int(payloadLen64)
   var maskKey: array[4, byte]
   if masked:
-    if buf.len - start < headerLen + 4: return false
+    if buf.len - start < headerLen + 4: return fpIncomplete
     for i in 0 ..< 4:
       maskKey[i] = byte(buf[start + headerLen + i])
     headerLen += 4
-  if buf.len - start < headerLen + payloadLen: return false
+  if buf.len - start < headerLen + payloadLen: return fpIncomplete
   var payload = newString(payloadLen)
   for i in 0 ..< payloadLen:
     let raw = byte(buf[start + headerLen + i])
     payload[i] = char(if masked: raw xor maskKey[i mod 4] else: raw)
   out_msg = WsMessage(complete: true, opcode: opcode, payload: payload)
   off = start + headerLen + payloadLen
-  true
+  fpFrame
 
 proc feed*(d: var WsFrameDecoder; data: string) =
+  ## Append `data` and queue every frame it completes. A refused frame
+  ## (see `closeCode`) ends the stream: the frames before it stay queued,
+  ## the bytes after it are dropped, and every later `feed` is ignored —
+  ## they cannot be trusted to begin at a frame boundary.
+  if d.refusedWith != 0:
+    return
   if data.len > 0:
     d.buf.add(data)
   var off = 0
   while off < d.buf.len:
     var msg: WsMessage
-    if not tryParseFrame(d.buf, off, msg):
+    case tryParseFrame(d.buf, off, msg)
+    of fpFrame:
+      d.queue.add msg
+    of fpIncomplete:
       break
-    d.queue.add msg
+    of fpTooBig:
+      d.refusedWith = WsCloseMessageTooBig
+      d.buf = ""
+      return
   if off > 0:
     if off >= d.buf.len:
       d.buf.setLen(0)
     else:
       d.buf = d.buf[off ..^ 1]
+
+proc closeCode*(d: WsFrameDecoder): int =
+  ## `0` while every frame so far has been accepted. Once a frame is refused
+  ## — its payload length over `MaxWsFramePayload`, or its 64-bit length
+  ## with the most significant bit set — the status code to close the
+  ## connection with: `WsCloseMessageTooBig` (1009). The decoder stays
+  ## usable: `popMessage` still delivers the frames that came before the
+  ## refused one, and nothing raises.
+  d.refusedWith
 
 proc popMessage*(d: var WsFrameDecoder): WsMessage =
   if d.queue.len == 0:

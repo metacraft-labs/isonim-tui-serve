@@ -213,3 +213,106 @@ suite "isonim-tui-serve: WebSocket frame bytes (RFC 6455 §5.2)":
       let m = dec.popMessage()
       check m.complete
       check m.payload == payload
+
+# ---------------------------------------------------------------------------
+# The bounded frame length. RFC 6455 §5.2 makes the 64-bit length an UNSIGNED
+# integer whose most significant bit MUST be 0. Read into an `int`, such a
+# length came out negative, passed the "has the whole frame arrived?" check
+# and reached `newString`, which raised out of `feed` — and in the bridge that
+# exception ended the whole server process. The decoder now refuses that
+# frame, and any frame over `MaxWsFramePayload`, from its header alone, with
+# close code 1009; it raises nothing and keeps the frames that came before.
+# ---------------------------------------------------------------------------
+
+proc lengthHeader(len64: uint64): string =
+  ## A masked binary frame header with a 64-bit length field — the bytes a
+  ## client sends before any payload.
+  result = "\x82\xFF"
+  for shift in countdown(7, 0):
+    result.add char((len64 shr (shift * 8)) and 0xFF)
+  result.add "\x01\x02\x03\x04"
+
+suite "isonim-tui-serve: WebSocket frame length bounds":
+
+  test "the stated maximum and close code":
+    check MaxWsFramePayload == 1_048_576
+    check WsCloseMessageTooBig == 1009
+    check encodeWsCloseFrame(WsCloseMessageTooBig) == "\x88\x02\x03\xF1"
+
+  test "a 127-length frame with the top bit set is refused with 1009":
+    var dec = initWsFrameDecoder()
+    dec.feed(lengthHeader(0x8000_0000_0000_0000'u64))
+    check dec.closeCode == WsCloseMessageTooBig
+    check not dec.popMessage().complete
+
+  test "every length with the top bit set is refused, the largest too":
+    for len64 in [0x8000_0000_0000_0000'u64, 0x8000_0000_0000_0005'u64,
+                  0xFFFF_FFFF_FFFF_FFFF'u64]:
+      var dec = initWsFrameDecoder()
+      dec.feed(lengthHeader(len64))
+      check dec.closeCode == 1009
+      check not dec.popMessage().complete
+
+  test "a frame over the maximum is refused with 1009":
+    for len64 in [uint64(MaxWsFramePayload) + 1, 0x7FFF_FFFF_FFFF_FFFF'u64]:
+      var dec = initWsFrameDecoder()
+      dec.feed(lengthHeader(len64))
+      check dec.closeCode == 1009
+      check not dec.popMessage().complete
+
+  test "the decoder survives a refusal: later bytes are ignored":
+    let mask: array[4, byte] = [byte 1, 2, 3, 4]
+    var dec = initWsFrameDecoder()
+    dec.feed(lengthHeader(0x8000_0000_0000_0000'u64))
+    dec.feed(encodeWsClientFrame(wsOpBinary, "after", mask))
+    dec.feed("")
+    check not dec.popMessage().complete
+    check dec.closeCode == 1009
+
+  test "the frames before a refused one are still delivered, in order":
+    let mask: array[4, byte] = [byte 9, 8, 7, 6]
+    var dec = initWsFrameDecoder()
+    dec.feed(encodeWsClientFrame(wsOpBinary, "first", mask) &
+             encodeWsClientFrame(wsOpText, "second", mask) &
+             lengthHeader(uint64(MaxWsFramePayload) + 1) &
+             encodeWsClientFrame(wsOpBinary, "third", mask))
+    check dec.closeCode == 1009
+    let a = dec.popMessage()
+    let b = dec.popMessage()
+    check a.complete and a.payload == "first"
+    check b.complete and b.payload == "second"
+    check not dec.popMessage().complete
+
+  test "the refusal comes from the length field, before mask and payload":
+    # Byte by byte: nothing is decided until the eighth length byte arrives,
+    # and the four mask bytes are not needed.
+    let header = lengthHeader(0x8000_0000_0000_0000'u64)
+    var dec = initWsFrameDecoder()
+    for i in 0 ..< 9:
+      dec.feed(header[i .. i])
+      check dec.closeCode == 0
+    dec.feed(header[9 .. 9])
+    check dec.closeCode == 1009
+
+  test "a normal frame still parses (the control)":
+    let mask: array[4, byte] = [byte 0x37, 0xFA, 0x21, 0x3D]
+    var dec = initWsFrameDecoder()
+    dec.feed(encodeWsClientFrame(wsOpBinary, "hello", mask))
+    let m = dec.popMessage()
+    check m.complete
+    check m.payload == "hello"
+    check dec.closeCode == 0
+
+  test "a frame of exactly the maximum still parses":
+    var payload = newString(MaxWsFramePayload)
+    for i in 0 ..< payload.len: payload[i] = char(i mod 253)
+    let mask: array[4, byte] = [byte 0xA1, 0xB2, 0xC3, 0xD4]
+    let frame = encodeWsClientFrame(wsOpBinary, payload, mask)
+    var dec = initWsFrameDecoder()
+    dec.feed(frame[0 ..< 10])
+    check dec.closeCode == 0
+    dec.feed(frame[10 .. ^1])
+    let m = dec.popMessage()
+    check m.complete
+    check m.payload == payload
+    check dec.closeCode == 0
