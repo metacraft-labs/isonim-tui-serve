@@ -52,8 +52,9 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   head is held to `MaxRequestLineBytes` (8 KiB) per line (`414` for the
   request line, `431` for a header line) and `MaxRequestHeadBytes` (64 KiB)
   in all (`431`). A refused request's connection is closed, nothing reaches
-  `authCheck` or the upgrade, and the server keeps serving. An error inside
-  one connection ends that connection only.
+  `authCheck` or the upgrade, and the server keeps serving. An exception
+  raised while serving one connection (a hosted app that cannot be started,
+  say) ends that connection only.
 - An in-memory static bundle (`ServeConfig.staticFiles`) for hosts
   that embed their frontend in their own executable, and a split
   `listen` / `boundPort` / `acceptLoop` so a caller can bind

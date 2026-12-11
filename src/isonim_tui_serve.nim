@@ -574,8 +574,9 @@ proc serveConnection(client: AsyncSocket; address: string;
   ## with `Connection: keep-alive`, and an upgrade request's connection is
   ## the bridge's (or closed) once the handler returns.
   ##
-  ## An error inside a connection ends that connection only: it is reported
-  ## on stderr, and the accept loop keeps serving the others.
+  ## An exception raised while serving the connection (a hosted app that
+  ## cannot be started, say) ends that connection only: it is reported on
+  ## stderr, and the accept loop keeps serving the others.
   try:
     while not client.isClosed:
       let (ok, req) = await readRequest(client, address)

@@ -24,17 +24,27 @@
 ##      the request served; a larger declared length is answered `413`
 ##      before any of the body is read, and a malformed or conflicting one
 ##      `400`.
-##   4. A request line over `MaxRequestLineBytes` is answered `414`, and a
-##      head over `MaxRequestHeadBytes` `431`.
-##   5. Controls: a plain request is served, and so is each request on a
+##   4. The head is bounded and well formed: a request line over
+##      `MaxRequestLineBytes` is answered `414`; a header line over it, or a
+##      head over `MaxRequestHeadBytes`, `431`; a header name that is not a
+##      token (`Transfer-Encoding :`) `400`; an HTTP major version other than
+##      1 `505`.
+##   5. An exception raised while serving one connection (the hosted app
+##      cannot be started) ends that connection only: the CLI keeps serving.
+##   6. Controls: a plain request is served, and so is each request on a
 ##      keep-alive connection, in turn.
 ##
 ## Every verdict is a status line, a byte string or a process state. The
 ## timeouts only bound how long a failing run waits; the healthy path
-## answers at once. Each refused request is sent whole and ends where the
-## server stops reading, so the server's close never discards unread bytes
-## (which would make the kernel reset the connection and could destroy the
-## reply before the client reads it).
+## answers at once.
+##
+## NO RESET CAN EAT A REPLY. A server that closes a connection with bytes
+## still unread in the kernel's receive queue makes the kernel answer with a
+## reset, which can destroy the reply before the client reads it. So every
+## refused request here either ends exactly where the server stops reading
+## (the over-long line and head cases), or is under 4000 bytes and sent in
+## one write, which the server's socket reads ahead in full before it
+## decides (the transfer-coded, length and token cases).
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, os, osproc, posix,
             streams, strutils, times, unittest]
@@ -183,12 +193,12 @@ proc cliBinary(): string =
     doAssert exit == 0, "failed to build the CLI: " & cmd
   CliBinary
 
-proc startCli(): (Process, Port) =
+proc startCli(app = "cat"): (Process, Port) =
   ## The CLI on a kernel-chosen loopback port, serving `static/` and hosting
-  ## `cat`; the port is read from its "listening on" line.
+  ## `app`; the port is read from its "listening on" line.
   let p = startProcess(cliBinary(),
                        args = ["--port", "0", "--static", RepoRoot / "static",
-                               "--app", "cat"],
+                               "--app", app],
                        options = {poStdErrToStdOut})
   let line = p.outputStream.readLine()
   doAssert line.startsWith("isonim-tui-serve listening on http://127.0.0.1:"),
@@ -352,9 +362,48 @@ suite "isonim-tui-serve: requests are read within bounds":
       let tooBig = waitFor exchange(port, head)
       check tooBig.text.startsWith("HTTP/1.1 431")
       check tooBig.closed
+      # One header line one byte over the line bound, sent without its end.
+      let longHeader = waitFor exchange(port,
+        "GET / HTTP/1.1\r\nX-Long: " & repeat('z', MaxRequestLineBytes - 7))
+      check longHeader.text.startsWith("HTTP/1.1 431")
+      check longHeader.closed
+      # Malformed heads: a field name that is not a token, and an HTTP
+      # major version this server does not speak.
+      for (request, status) in [
+          ("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
+           "Transfer-Encoding : chunked\r\n\r\n0\r\n\r\n", "400"),
+          ("GET / HTTP/1.1\r\n folded: line\r\n\r\n", "400"),
+          ("GET / HTTP/2.0\r\nHost: 127.0.0.1\r\n\r\n", "505")]:
+        checkpoint(request)
+        let reply = waitFor exchange(port, request)
+        check reply.text.startsWith("HTTP/1.1 " & status)
+        check reply.text.count("HTTP/1.1 ") == 1
+        check reply.closed
       let page = waitFor exchange(port, PlainGet)
       check page.text.startsWith("HTTP/1.1 200")
       stopServer(server)
+
+  test "test_serve_keeps_serving_after_one_connection_fails":
+    ## The hosted app cannot be started: the upgrade's connection ends, and
+    ## the next request is served by the same process.
+    when defined(windows):
+      skip()
+    else:
+      let (p, port) = startCli(app = RepoRoot / "tests" / "no_such_app")
+      let upgrade = waitFor exchange(port,
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" &
+        "Sec-WebSocket-Version: 13\r\n\r\n")
+      let page = waitFor exchange(port, PlainGet)
+      let survived = p.running
+      let output = stopCli(p)
+      checkpoint("CLI output after its first line:\n" & output)
+      check upgrade.text.startsWith("HTTP/1.1 101")
+      check upgrade.closed
+      check survived
+      check page.text.startsWith("HTTP/1.1 200")
+      check "ended by an error" in output
 
   test "test_serve_keep_alive_serves_each_request_in_turn":
     when defined(windows):
