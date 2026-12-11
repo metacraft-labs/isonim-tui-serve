@@ -114,6 +114,13 @@
 ##     gating plain and upgrade requests, and the CLI (compiled from ``src``
 ##     at run time). ``when defined(windows): skip()`` per socket test, like
 ##     the bridge suites, and in the same capacity-1 pool.
+##   * ``test_serve_bounds_request_bodies`` — every request read within
+##     bounds: a ``Transfer-Encoding`` body refused unread, the
+##     ``Content-Length`` and head limits, and the CLI (compiled from ``src``
+##     at run time, serving ``static``, hosting ``cat``) still serving a
+##     page and a WebSocket round trip after a request declaring a 128 TiB
+##     chunk. ``when defined(windows): skip()`` per test, in the bridge
+##     pool, with ``src`` and ``static`` as run-time inputs.
 ##   * ``test_nimcache_is_worktree_local`` — the worktree-local nimcache
 ##     contract of the repo-root ``config.nims``. It probes the real
 ##     compiler with ``nim dump`` (config evaluation only: no compile, no
@@ -239,6 +246,14 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   ServeTestSpec(source: "tests/test_serve_binds_loopback_by_default.nim",
     binary: "build/test-bin/test_serve_binds_loopback_by_default",
     pool: bridgePool, runtimeInputs: @["src"]),
+  # Requests read within bounds: a chunked body refused unread, the body and
+  # head limits, and a CLI that keeps serving after a 128 TiB chunk size.
+  # Compiles and runs the CLI from ``src`` at run time (serving ``static``,
+  # hosting ``cat``) and binds real sockets, so it shares the bridge pool
+  # and declares both as run-time inputs.
+  ServeTestSpec(source: "tests/test_serve_bounds_request_bodies.nim",
+    binary: "build/test-bin/test_serve_bounds_request_bodies",
+    pool: bridgePool, runtimeInputs: @["src", "static"]),
   # The worktree-local nimcache contract (``config.nims``): probes the real
   # compiler with ``nim dump`` (config evaluation only, no compile, no
   # socket), and checks that this binary was itself compiled with a

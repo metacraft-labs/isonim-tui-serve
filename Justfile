@@ -19,7 +19,7 @@ nim-flags := "--styleCheck:usages --styleCheck:error"
 # never runs it either. The two round-trip suites below had been absent
 # since they were written, so no gate had ever executed them; keep this
 # list, `serveTestSpecs` and `tests/` in step whenever a suite is added.
-tests := "tests/test_serve_packet_framing.nim tests/test_serve_wsframe_round_trip.nim tests/test_serve_element_tree_roundtrip.nim tests/test_serve_select_story_roundtrip.nim tests/test_serve_caps_declaration.nim tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim tests/test_serve_binds_loopback_by_default.nim tests/test_nimcache_is_worktree_local.nim tests/test_no_legacy_isonim_apis.nim tests/test_no_private_spec_citations.nim"
+tests := "tests/test_serve_packet_framing.nim tests/test_serve_wsframe_round_trip.nim tests/test_serve_element_tree_roundtrip.nim tests/test_serve_select_story_roundtrip.nim tests/test_serve_caps_declaration.nim tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim tests/test_serve_binds_loopback_by_default.nim tests/test_serve_bounds_request_bodies.nim tests/test_nimcache_is_worktree_local.nim tests/test_no_legacy_isonim_apis.nim tests/test_no_private_spec_citations.nim"
 
 # Build through the Reprobuild graph (`repro.nim`), which leases every action
 # from the host's RunQuota budget: the server (`test-logs/isonim_tui_serve`),
@@ -48,7 +48,8 @@ test-unit:
 test-integration:
     @mkdir -p test-logs
     @for t in tests/test_serve_packet_bridge.nim tests/test_serve_bridge_child_io.nim \
-              tests/test_serve_binds_loopback_by_default.nim; do \
+              tests/test_serve_binds_loopback_by_default.nim \
+              tests/test_serve_bounds_request_bodies.nim; do \
       echo "[integration] $t"; \
       {{rq}} nim c {{nim-flags}} {{src-paths}} --mm:orc -d:release --threads:on \
           -r $t 2>&1 | tee -a test-logs/test-integration.log; \

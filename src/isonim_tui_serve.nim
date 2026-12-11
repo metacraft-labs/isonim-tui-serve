@@ -13,10 +13,12 @@
 ##   * `P` and `M` packets travel browser → server; the server forwards
 ##     them to the hosted child app's stdin.
 ##
-## Hand-rolled RFC 6455 framing (sec 5). The HTTP/Upgrade handshake
-## reuses `std/asynchttpserver`. We do not implement compression
-## extensions, fragmented messages > 1 frame, or TLS — this is a
-## development-time bridge, not a production-edge gateway.
+## Hand-rolled RFC 6455 framing (sec 5). The listening socket comes from
+## `std/asynchttpserver`; each request on it is read by this module's
+## bounded reader (`readRequest`), which holds the head and the body to
+## fixed sizes and refuses transfer-coded bodies before reading them. We do
+## not implement compression extensions, fragmented messages > 1 frame, or
+## TLS — this is a development-time bridge, not a production-edge gateway.
 ##
 ## Every value flowing through the public API is value-typed. The
 ## server itself is a `ref object` because it owns a listening socket
@@ -24,7 +26,7 @@
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, base64,
             httpcore, importutils, nativesockets, net, os, oserrors, osproc,
-            posix, strutils]
+            posix, strutils, uri]
 import std/sha1 as sha1Mod
 
 import ./isonim_tui_serve/packet
@@ -49,6 +51,23 @@ const
     ## Long enough for a hosted app that closes a database or a debugger
     ## engine on SIGTERM; short enough that a wedged one cannot hold the
     ## accept loop.
+
+  MaxRequestLineBytes* = 8 * 1024
+    ## The longest request line, and the longest header line, the server
+    ## reads: a longer request line is answered `414`, a longer header line
+    ## `431`. The same per-line ceiling `std/asynchttpserver` applies.
+
+  MaxRequestHeadBytes* = 64 * 1024
+    ## The largest request head (the request line and every header line,
+    ## line ends included) the server reads; a larger one is answered `431`.
+
+  MaxRequestBodyBytes* = 64 * 1024
+    ## The largest request body the server reads. Nothing it serves takes a
+    ## body (static files and the WebSocket upgrade are `GET`s), so this is
+    ## only what a client can make it hold in memory. A larger
+    ## `Content-Length` is answered `413` before any of the body is read. A
+    ## body framed by a `Transfer-Encoding` (`chunked`) is not read at all:
+    ## it is answered `411 Length Required`.
 
 # ---------------------------------------------------------------------------
 # Server type
@@ -396,6 +415,191 @@ proc handler(req: Request; cfg: ServeConfig) {.async.} =
     await serveStatic(req, cfg)
 
 # ---------------------------------------------------------------------------
+# Bounded request reader
+#
+# WHY NOT `asynchttpserver.acceptRequest`. Its per-connection loop reads each
+# request's body before the request reaches any callback, and it takes a
+# `Transfer-Encoding: chunked` body's sizes on trust: each chunk-size line is
+# parsed as hex and that many bytes are allocated at once, with no limit
+# (`maxBody` bounds `Content-Length` only). One request whose chunk size is
+# `7fffffffffff` asks for 128 TiB and ends the process with "out of memory",
+# before `authCheck` or the upgrade branch could see the request. No callback
+# can come early enough, so the connection loop below replaces it: it reads
+# the head within `MaxRequestLineBytes` / `MaxRequestHeadBytes`, refuses a
+# transfer-coded body without reading it, and reads a `Content-Length` body
+# only up to `MaxRequestBodyBytes`.
+# ---------------------------------------------------------------------------
+
+const TokenChars = {'!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^',
+                    '_', '`', '|', '~'} + Digits + Letters
+  ## RFC 9110 §5.6.2 `tchar`: the characters of a header field name.
+
+proc refuseRequest(client: AsyncSocket; code: HttpCode) {.async.} =
+  ## Answer `code` and close the connection. The request's body, if any, is
+  ## still unread, so nothing that follows it on this connection can be read
+  ## as a request.
+  let text = $code
+  try:
+    await client.send("HTTP/1.1 " & text & "\r\nContent-Length: " &
+                      $text.len & "\r\nConnection: close\r\n\r\n" & text)
+  except CatchableError:
+    discard
+  client.close()
+
+proc declaredLength(value: string): int =
+  ## The body length one `Content-Length` value declares: -1 unless it is a
+  ## run of decimal digits. Saturates at `MaxRequestBodyBytes + 1`, so a
+  ## length of any size is "too large" rather than an overflow.
+  if value.len == 0:
+    return -1
+  for c in value:
+    if c notin Digits:
+      return -1
+    result = min(result * 10 + (ord(c) - ord('0')), MaxRequestBodyBytes + 1)
+
+proc readRequest(client: AsyncSocket;
+                 address: string): Future[(bool, Request)] {.async.} =
+  ## Read one request from `client`, head and body, within the bounds above.
+  ## `(true, request)` when there is a request to handle; `(false, _)` when
+  ## there is none, because the peer hung up or because the request was
+  ## refused, and in both cases the connection is closed.
+  var req = Request(client: client, hostname: address,
+                    headers: newHttpHeaders(), url: initUri())
+  # One empty line before the request line is tolerated (RFC 9112 §2.2), as
+  # `std/asynchttpserver` tolerates it.
+  var line = ""
+  for attempt in 0 .. 1:
+    line = await client.recvLine(maxLength = MaxRequestLineBytes)
+    if line.len == 0:
+      client.close()
+      return (false, req)
+    if line.len > MaxRequestLineBytes:
+      await refuseRequest(client, Http414)
+      return (false, req)
+    if line != "\r\n":
+      break
+  var headBytes = line.len + 2
+
+  let parts = line.split(' ')
+  if parts.len != 3:
+    await refuseRequest(client, Http400)
+    return (false, req)
+  case parts[0]
+  of "GET": req.reqMethod = HttpGet
+  of "POST": req.reqMethod = HttpPost
+  of "HEAD": req.reqMethod = HttpHead
+  of "PUT": req.reqMethod = HttpPut
+  of "DELETE": req.reqMethod = HttpDelete
+  of "PATCH": req.reqMethod = HttpPatch
+  of "OPTIONS": req.reqMethod = HttpOptions
+  of "CONNECT": req.reqMethod = HttpConnect
+  of "TRACE": req.reqMethod = HttpTrace
+  else:
+    await refuseRequest(client, Http400)
+    return (false, req)
+  try:
+    parseUri(parts[1], req.url)
+  except ValueError:
+    await refuseRequest(client, Http400)
+    return (false, req)
+  let version = parts[2]
+  if version.len != 8 or not version.startsWith("HTTP/") or
+     version[5] notin Digits or version[6] != '.' or version[7] notin Digits:
+    await refuseRequest(client, Http400)
+    return (false, req)
+  req.protocol = (orig: version, major: ord(version[5]) - ord('0'),
+                  minor: ord(version[7]) - ord('0'))
+  if req.protocol.major != 1:
+    await refuseRequest(client, Http505)
+    return (false, req)
+
+  var lengths: seq[string] = @[]
+  var transferCoded = false
+  while true:
+    line = await client.recvLine(maxLength = MaxRequestLineBytes)
+    if line.len == 0:
+      client.close()
+      return (false, req)
+    if line == "\r\n":
+      break
+    headBytes += line.len + 2
+    if line.len > MaxRequestLineBytes or headBytes > MaxRequestHeadBytes:
+      await refuseRequest(client, Http431)
+      return (false, req)
+    # A field name is a token: no whitespace before the colon (RFC 9112
+    # §5.1), so `Transfer-Encoding :` cannot slip past the check below.
+    let colon = line.find(':')
+    if colon <= 0 or not allCharsInSet(line[0 ..< colon], TokenChars):
+      await refuseRequest(client, Http400)
+      return (false, req)
+    let (key, values) = parseHeader(line)
+    if cmpIgnoreCase(key, "Content-Length") == 0:
+      lengths.add(values)
+    elif cmpIgnoreCase(key, "Transfer-Encoding") == 0:
+      transferCoded = true
+    req.headers[key] = values
+
+  # A transfer-coded body's size is known only from the coding itself, and
+  # nothing here decodes one: refuse it unread, whatever the method.
+  if transferCoded:
+    await refuseRequest(client, Http411)
+    return (false, req)
+  # Every `Content-Length` value, on one line or several, must declare the
+  # same length (RFC 9110 §8.6).
+  var bodyLen = 0
+  for i, value in lengths:
+    let n = declaredLength(value.strip())
+    if n < 0 or (i > 0 and n != bodyLen):
+      await refuseRequest(client, Http400)
+      return (false, req)
+    bodyLen = n
+  if bodyLen > MaxRequestBodyBytes:
+    await refuseRequest(client, Http413)
+    return (false, req)
+  if bodyLen > 0:
+    if "100-continue" in req.headers.getOrDefault("Expect"):
+      await client.send("HTTP/1.1 100 Continue\r\n\r\n")
+    req.body = await client.recv(bodyLen)
+    if req.body.len != bodyLen:
+      # The peer hung up inside the body.
+      client.close()
+      return (false, req)
+  return (true, req)
+
+proc serveConnection(client: AsyncSocket; address: string;
+                     cfg: ServeConfig) {.async.} =
+  ## Serve one connection's requests in turn until either side closes it.
+  ## Persistence follows `std/asynchttpserver`: an HTTP/1.1 connection stays
+  ## open unless the request said `Connection: close`, an HTTP/1.0 one only
+  ## with `Connection: keep-alive`, and an upgrade request's connection is
+  ## the bridge's (or closed) once the handler returns.
+  ##
+  ## An error inside a connection ends that connection only: it is reported
+  ## on stderr, and the accept loop keeps serving the others.
+  try:
+    while not client.isClosed:
+      let (ok, req) = await readRequest(client, address)
+      if not ok:
+        break
+      await handler(req, cfg)
+      if client.isClosed:
+        break
+      let connection = req.headers.getOrDefault("Connection")
+      let persistent =
+        if "upgrade" in connection or "close" in connection: false
+        elif req.protocol == HttpVer11: true
+        else: "keep-alive" in connection
+      if not persistent:
+        client.close()
+  except CatchableError as e:
+    try:
+      stderr.writeLine("isonim-tui-serve: connection from " & address &
+                       " ended by an error: " & e.msg)
+    except IOError:
+      discard
+    try: client.close() except CatchableError: discard
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -438,7 +642,12 @@ proc requireBindAllowed*(cfg: ServeConfig) =
       "check (ServeConfig.authCheck)")
 
 proc newServer*(cfg: ServeConfig): Server =
-  Server(cfg: cfg, httpServer: newAsyncHttpServer(), listening: false)
+  # `maxBody` is the standard library reader's own `Content-Length` limit.
+  # `acceptLoop` does not use that reader (see "Bounded request reader"); the
+  # limit is set to the same bound so that the two can never disagree.
+  Server(cfg: cfg,
+         httpServer: newAsyncHttpServer(maxBody = MaxRequestBodyBytes),
+         listening: false)
 
 proc listen*(s: Server) =
   ## Bind and listen, WITHOUT accepting anything yet.
@@ -462,6 +671,12 @@ proc listen*(s: Server) =
   s.httpServer.listen(s.cfg.port, s.cfg.address, bindDomain(s.cfg.address))
   s.listening = true
 
+proc listeningSocket(s: Server): AsyncSocket =
+  ## The listening socket. `asynchttpserver` keeps it private and offers only
+  ## `getPort`; `privateAccess` reads the same socket that `getPort` reads.
+  privateAccess(AsyncHttpServer)
+  s.httpServer.socket
+
 proc boundPort*(s: Server): Port =
   ## The port actually bound, which is the ONLY meaningful answer when
   ## `cfg.port` is 0. Callable only after `listen`; before it, the underlying
@@ -476,17 +691,17 @@ proc boundAddress*(s: Server): string =
   ## `cfg.address`.
   if not s.listening:
     return s.cfg.address
-  # `asynchttpserver` keeps its socket private and offers only `getPort`;
-  # `privateAccess` reads the same socket that `getPort` reads.
-  privateAccess(AsyncHttpServer)
-  result = getLocalAddr(s.httpServer.socket)[0]
+  result = getLocalAddr(s.listeningSocket())[0]
 
 proc acceptLoop*(s: Server) {.async.} =
   ## Accept forever. `listen` must have been called.
-  proc cb(req: Request) {.async.} =
-    await handler(req, s.cfg)
+  ##
+  ## Each connection is served by the bounded reader (`serveConnection`),
+  ## not by `asynchttpserver.acceptRequest`, whose reader allocates whatever
+  ## a chunked body's size lines declare; see "Bounded request reader".
   while true:
-    await s.httpServer.acceptRequest(cb)
+    let (address, client) = await s.listeningSocket().acceptAddr()
+    asyncCheck serveConnection(client, address, s.cfg)
 
 proc serve*(s: Server) {.async.} =
   ## Block-forever serve loop. Run it with `waitFor`.

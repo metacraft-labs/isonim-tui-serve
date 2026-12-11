@@ -41,6 +41,19 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   width table, truecolor and SGR mouse (`ClientCaps`,
   `encodeCapsMeta` / `decodeCapsMeta` in `packet.nim`). A hosted app
   reads it as its answers and asks nothing.
+- Requests read within fixed bounds. Each request is read by the server's
+  own bounded reader, not by `std/asynchttpserver`'s, which allocates
+  whatever a chunked body's size lines declare: one request declaring a
+  128 TiB chunk ended the process before any handler saw it. A body framed
+  by a `Transfer-Encoding` (`chunked` included) is refused unread with
+  `411 Length Required`; a `Content-Length` body is read up to
+  `MaxRequestBodyBytes` (64 KiB), and a larger declared length is `413`
+  before any of it is read (a malformed or conflicting one is `400`); the
+  head is held to `MaxRequestLineBytes` (8 KiB) per line (`414` for the
+  request line, `431` for a header line) and `MaxRequestHeadBytes` (64 KiB)
+  in all (`431`). A refused request's connection is closed, nothing reaches
+  `authCheck` or the upgrade, and the server keeps serving. An error inside
+  one connection ends that connection only.
 - An in-memory static bundle (`ServeConfig.staticFiles`) for hosts
   that embed their frontend in their own executable, and a split
   `listen` / `boundPort` / `acceptLoop` so a caller can bind
@@ -141,6 +154,9 @@ tests/
   test_serve_binds_loopback_by_default.nim
                                      # loopback default, non-loopback
                                      # refusal, authCheck, CLI
+  test_serve_bounds_request_bodies.nim
+                                     # chunked bodies refused unread,
+                                     # body and head limits, CLI survives
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip (no I/O)
   test_serve_element_tree_roundtrip.nim
