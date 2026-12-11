@@ -236,10 +236,12 @@ proc forwardWsToChildStdin(client: AsyncSocket; child: Process) {.async.} =
             return
           off += int(w)
     if dec.closeCode != 0:
-      # The decoder refused a frame by its length (`MaxWsFramePayload`).
-      # The frames before it have been forwarded above; this connection
-      # ends here with a Close frame naming the reason (RFC 6455 §7.4.1:
-      # 1009, message too big), and the server goes on serving the others.
+      # The decoder refused a frame: by its length (`MaxWsFramePayload`),
+      # or by an undefined opcode or a reserved bit in its first byte. The
+      # frames before it have been forwarded above and nothing after it is;
+      # this connection ends here with a Close frame naming the reason
+      # (RFC 6455 §7.4.1: 1009, message too big, or 1002, protocol error),
+      # and the server goes on serving the others.
       try:
         await client.send(encodeWsCloseFrame(dec.closeCode))
       except CatchableError:

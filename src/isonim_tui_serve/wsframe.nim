@@ -13,6 +13,10 @@
 ##     `MaxWsFramePayload` (1 MiB), or whose 64-bit length has its most
 ##     significant bit set, is refused from its header alone and the
 ##     decoder reports close code 1009 (`closeCode`).
+##   * Defined opcodes and clear reserved bits only: a frame whose opcode
+##     is not one of the six RFC 6455 defines, or that sets RSV1, RSV2 or
+##     RSV3 (no extension is ever negotiated), is refused from its first
+##     byte and the decoder reports close code 1002 (`closeCode`).
 ##
 ## Hand-rolled because:
 ##
@@ -40,9 +44,25 @@ const
     ## `WsFrameDecoder.closeCode` reports for a refused frame, and the one
     ## the bridge closes that connection with.
 
+  WsCloseProtocolError* = 1002
+    ## RFC 6455 §7.4.1 status code 1002, "protocol error": the close code
+    ## `WsFrameDecoder.closeCode` reports for a frame with an undefined
+    ## opcode or a reserved bit set, and the one the bridge closes that
+    ## connection with.
+
   WsLengthMsb = 1'u64 shl 63
     ## RFC 6455 §5.2: the most significant bit of a 64-bit payload length
     ## MUST be 0.
+
+  WsRsvBits = 0x70'u8
+    ## RSV1, RSV2 and RSV3 of a frame's first byte. RFC 6455 §5.2: they MUST
+    ## be 0 unless an extension that defines them was negotiated, and the
+    ## handshake here negotiates none.
+
+  WsDefinedOpcodes = {0x0'u8, 0x1, 0x2, 0x8, 0x9, 0xA}
+    ## The opcode nibbles `WsOpcode` names. RFC 6455 §5.2 reserves the other
+    ## ten (0x3-0x7 and 0xB-0xF), and an endpoint that receives one MUST
+    ## fail the connection.
 
 type
   WsOpcode* = enum
@@ -140,6 +160,8 @@ type
     fpIncomplete  ## the buffer does not hold the whole frame yet
     fpFrame       ## one frame parsed
     fpTooBig      ## the header announces a payload length that is refused
+    fpProtocolError
+      ## the first byte carries an undefined opcode or a reserved bit
 
 proc tryParseFrame(buf: string; off: var int;
                    out_msg: var WsMessage): FrameParse =
@@ -149,12 +171,22 @@ proc tryParseFrame(buf: string; off: var int;
   ## buffer doesn't yet hold a complete frame, and `fpTooBig` as soon as the
   ## length field shows a payload over `MaxWsFramePayload` or with the most
   ## significant bit of a 64-bit length set — without waiting for the mask
-  ## key or the payload.
+  ## key or the payload. Returns `fpProtocolError` as soon as the first byte
+  ## shows an opcode outside `WsDefinedOpcodes` or a reserved bit set.
   let start = off
-  if buf.len - start < 2: return fpIncomplete
+  if buf.len - start < 1: return fpIncomplete
   let b0 = uint8(buf[start])
+  # The opcode nibble is checked as an INTEGER before it becomes a `WsOpcode`.
+  # The enum has holes and ends at 0xA, so converting 0xB-0xF raised a
+  # RangeDefect (the range check stays on in -d:release) that left `feed`, the
+  # async handlers and the whole bridge process; 0x3-0x7 landed in the holes
+  # and passed as frames no endpoint defines.
+  let opBits = b0 and 0x0F
+  if (b0 and WsRsvBits) != 0 or opBits notin WsDefinedOpcodes:
+    return fpProtocolError
+  let opcode = WsOpcode(opBits)
+  if buf.len - start < 2: return fpIncomplete
   let b1 = uint8(buf[start + 1])
-  let opcode = WsOpcode(int(b0 and 0x0F))
   let masked = (b1 and 0x80) != 0
   let lenField = b1 and 0x7F
   var headerLen = 2
@@ -216,6 +248,10 @@ proc feed*(d: var WsFrameDecoder; data: string) =
       d.refusedWith = WsCloseMessageTooBig
       d.buf = ""
       return
+    of fpProtocolError:
+      d.refusedWith = WsCloseProtocolError
+      d.buf = ""
+      return
   if off > 0:
     if off >= d.buf.len:
       d.buf.setLen(0)
@@ -223,12 +259,20 @@ proc feed*(d: var WsFrameDecoder; data: string) =
       d.buf = d.buf[off ..^ 1]
 
 proc closeCode*(d: WsFrameDecoder): int =
-  ## `0` while every frame so far has been accepted. Once a frame is refused
-  ## — its payload length over `MaxWsFramePayload`, or its 64-bit length
-  ## with the most significant bit set — the status code to close the
-  ## connection with: `WsCloseMessageTooBig` (1009). The decoder stays
-  ## usable: `popMessage` still delivers the frames that came before the
-  ## refused one, and nothing raises.
+  ## `0` while every frame so far has been accepted. Once a frame is refused,
+  ## the status code to close the connection with:
+  ##
+  ##   * `WsCloseMessageTooBig` (1009) — its payload length over
+  ##     `MaxWsFramePayload`, or its 64-bit length with the most significant
+  ##     bit set;
+  ##   * `WsCloseProtocolError` (1002) — an opcode outside
+  ##     `WsDefinedOpcodes` (0x3-0x7, 0xB-0xF), or RSV1, RSV2 or RSV3 set.
+  ##
+  ## The decoder stays usable: `popMessage` still delivers the frames that
+  ## came before the refused one. `feed` raises nothing for any input,
+  ## because every header field that could fail a conversion (the opcode,
+  ## the reserved bits, the length) is checked as an integer before it is
+  ## converted.
   d.refusedWith
 
 proc popMessage*(d: var WsFrameDecoder): WsMessage =

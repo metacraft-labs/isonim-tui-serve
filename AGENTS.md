@@ -18,6 +18,14 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   forwarded, the bridge sends a Close frame with status 1009
   (message too big) and ends that connection, and goes on serving
   the others.
+- **Defined opcodes and clear reserved bits only.** A frame whose
+  opcode is not one RFC 6455 defines (0x3-0x7, 0xB-0xF), or that sets
+  RSV1, RSV2 or RSV3 (no extension is negotiated), is refused from
+  its first byte the same way, with a Close frame carrying status
+  1002 (protocol error). The decoder raises nothing for any input:
+  the opcode, the reserved bits and the length are each checked as
+  integers before any of them is converted, so a malformed header
+  ends only its own connection, never the server.
 - Self-contained packet codec (`src/isonim_tui_serve/packet.nim`) —
   the same `D`/`M`/`P` 1-byte-type + 4-byte-BE-length wire shape
   that `isonim-tui/drivers/web_driver.nim` speaks.
@@ -147,13 +155,14 @@ tests/
                                      # real subprocess
   test_serve_bridge_child_io.nim      # stream integrity, stderr drain,
                                      # reaping, bind(0), refused
-                                     # frame lengths
+                                     # frame lengths and opcodes
   test_serve_binds_loopback_by_default.nim
                                      # loopback default, non-loopback
                                      # refusal, authCheck, CLI
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
-                                     # length bounds (no I/O)
+                                     # length bounds, opcode and
+                                     # reserved-bit refusal (no I/O)
   test_serve_element_tree_roundtrip.nim
                                      # element-tree body codec (no I/O)
   test_serve_select_story_roundtrip.nim

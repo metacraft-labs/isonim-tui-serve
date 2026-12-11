@@ -26,6 +26,8 @@
 ##      shadows `staticDir`.
 ##   5. **A refused frame length ends only its own connection** — a Close
 ##      frame with 1009, the app reaped — and the server keeps serving.
+##   6. **So does an undefined opcode or a reserved bit** — a Close frame
+##      with 1002 instead.
 ##
 ## *Not timing-dependent.* Every verdict is a count or a state, never a
 ## deadline: claim 1 asserts *exactly* the packets sent came back, in order;
@@ -873,27 +875,30 @@ proc refusedFrameFlow(port: int; header: string):
   let answer = if got.len == 1: got[0] else: ""
   return (answer, frames, closed)
 
-template checkRefusedWith1009(len64: uint64) =
-  ## The connection that sent the header gets exactly one frame back, a Close
-  ## frame carrying 1009, and is closed; its app is reaped; and the server
-  ## still serves the next connection (the control). A template, so that its
-  ## `check`s fail the `test` it is expanded in.
+template checkRefusedWith(header, closePayload: string) =
+  ## The connection that sent `header` gets exactly one frame back, a Close
+  ## frame whose payload is `closePayload` (the big-endian status code), and
+  ## is closed; its app is reaped; and the server still serves the next
+  ## connection (the control). A template, so that its `check`s fail the
+  ## `test` it is expanded in.
   let server = startServer(ServeConfig(
     port: Port(0), address: "127.0.0.1", staticDir: ".",
     launchApp: makeLauncher(fixturePath(), mergeStderr = false)))
   let port = int(server.boundPort())
-  let (answer, frames, closed) = waitFor refusedFrameFlow(port,
-                                                         lengthHeader(len64))
+  let (answer, frames, closed) = waitFor refusedFrameFlow(port, header)
   require answer.startsWith("pid:")
   check frames.len == 1
   if frames.len == 1:
     check frames[0].opcode == wsOpClose
-    check frames[0].payload == "\x03\xF1"  # 1009, big-endian
+    check frames[0].payload == closePayload
   check closed
   check waitGone(parseInt(answer[4 ..^ 1])) == '-'
   check waitFor(streamFlow(port, 1)) == @["echo:seq0|"]
   server.close()
   pumpDispatcher(200)
+
+template checkRefusedWith1009(len64: uint64) =
+  checkRefusedWith(lengthHeader(len64), "\x03\xF1")  # 1009, big-endian
 
 suite "isonim-tui-serve: refused frame lengths":
 
@@ -912,3 +917,38 @@ suite "isonim-tui-serve: refused frame lengths":
       skip()
     else:
       checkRefusedWith1009(uint64(MaxWsFramePayload) + 1)
+
+# ---------------------------------------------------------------------------
+# Undefined opcodes and reserved bits. Opcode 0xB-0xF used to raise out of
+# the decoder's conversion to `WsOpcode` and end the bridge process; now such
+# a frame, one with opcode 0x3-0x7, and one with RSV1-3 set end ITS
+# connection with a Close frame carrying 1002 (protocol error).
+# ---------------------------------------------------------------------------
+
+proc firstByteFrame(b0: int): string =
+  ## A masked frame with first byte `b0` and the one-byte payload "x".
+  result = char(b0) & "\x81\x01\x02\x03\x04"
+  result.add char(uint8('x') xor 1)
+
+suite "isonim-tui-serve: refused opcodes and reserved bits":
+
+  test "test_serve_bridge_refuses_an_undefined_opcode_with_1002":
+    ## 0x8B: FIN + opcode 0xB, past the end of `WsOpcode`.
+    when defined(windows):
+      skip()
+    else:
+      checkRefusedWith(firstByteFrame(0x8B), "\x03\xEA")  # 1002
+
+  test "test_serve_bridge_refuses_an_opcode_in_a_hole_with_1002":
+    ## 0x83: FIN + opcode 0x3, between the defined data and control opcodes.
+    when defined(windows):
+      skip()
+    else:
+      checkRefusedWith(firstByteFrame(0x83), "\x03\xEA")
+
+  test "test_serve_bridge_refuses_a_reserved_bit_with_1002":
+    ## 0xC2: FIN + RSV1 + binary; no extension is negotiated.
+    when defined(windows):
+      skip()
+    else:
+      checkRefusedWith(firstByteFrame(0xC2), "\x03\xEA")

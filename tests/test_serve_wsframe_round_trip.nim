@@ -316,3 +316,127 @@ suite "isonim-tui-serve: WebSocket frame length bounds":
     check m.complete
     check m.payload == payload
     check dec.closeCode == 0
+
+# ---------------------------------------------------------------------------
+# Undefined opcodes and reserved bits. RFC 6455 §5.2 defines six opcodes
+# (0x0, 0x1, 0x2, 0x8, 0x9, 0xA), reserves the other ten, and requires RSV1,
+# RSV2 and RSV3 to be 0 unless an extension was negotiated (none is here); a
+# frame that breaks either rule fails the connection. The opcode nibble used
+# to be converted straight to `WsOpcode`: for 0xB-0xF that conversion raised a
+# RangeDefect out of `feed` (the range check stays on in -d:release), and
+# 0x3-0x7 fell into the enum's holes and passed as frames. The decoder now
+# refuses both, and a reserved bit, from the first byte with close code 1002,
+# raises nothing and keeps the frames that came before.
+# ---------------------------------------------------------------------------
+
+proc rawFrame(b0: int; payload: string): string =
+  ## A masked frame with first byte `b0`, built byte by byte, independent of
+  ## the encoder (which cannot express an undefined opcode or a reserved bit).
+  let key = [byte 0x5A, 0x01, 0xC3, 0x7E]
+  result = char(b0) & char(0x80 or payload.len)
+  for b in key: result.add char(b)
+  result.add masked(payload, key)
+
+proc feedRaised(dec: var WsFrameDecoder; bytes: string): string =
+  ## `""` when `feed` returns, else the name of what it raised — so a raise
+  ## is reported as a failed check naming the exception, per input.
+  try:
+    dec.feed(bytes)
+  except CatchableError, Defect:
+    result = $getCurrentException().name
+
+proc drain(dec: var WsFrameDecoder): seq[WsMessage] =
+  while true:
+    let m = dec.popMessage()
+    if not m.complete: break
+    result.add m
+
+const DefinedNibbles = [0x0, 0x1, 0x2, 0x8, 0x9, 0xA]
+
+suite "isonim-tui-serve: WebSocket opcodes and reserved bits":
+
+  test "the stated close code":
+    check WsCloseProtocolError == 1002
+    check encodeWsCloseFrame(WsCloseProtocolError) == "\x88\x02\x03\xEA"
+
+  test "every one of the 16 opcode nibbles: defined decode, undefined refused with 1002":
+    let mask: array[4, byte] = [byte 3, 1, 4, 1]
+    for nibble in 0x0 .. 0xF:
+      let before = encodeWsClientFrame(wsOpBinary, "before", mask)
+      let after = encodeWsClientFrame(wsOpBinary, "after", mask)
+      var dec = initWsFrameDecoder()
+      let raised = dec.feedRaised(before & rawFrame(0x80 or nibble, "op") &
+                                  after)
+      checkpoint "opcode nibble " & $nibble
+      check raised == ""
+      let msgs = dec.drain()
+      if nibble in DefinedNibbles:
+        # Decodes exactly as before: all three frames, the middle one with
+        # its opcode and payload, and no refusal.
+        check dec.closeCode == 0
+        check msgs.len == 3
+        if msgs.len == 3:
+          check ord(msgs[1].opcode) == nibble
+          check msgs[1].payload == "op"
+          check msgs[0].payload == "before"
+          check msgs[2].payload == "after"
+      else:
+        # Refused with 1002: the frame before it is delivered; neither the
+        # refused frame nor anything after it is.
+        check dec.closeCode == WsCloseProtocolError
+        check msgs.len == 1
+        if msgs.len == 1:
+          check msgs[0].payload == "before"
+        check dec.feedRaised(after) == ""
+        check not dec.popMessage().complete
+        check dec.closeCode == WsCloseProtocolError
+
+  test "an undefined opcode is refused from the first byte alone":
+    for nibble in [0x3, 0x7, 0xB, 0xF]:
+      var dec = initWsFrameDecoder()
+      check dec.feedRaised($char(0x80 or nibble)) == ""
+      check dec.closeCode == WsCloseProtocolError
+    var ok = initWsFrameDecoder()
+    check ok.feedRaised("\x82") == ""
+    check ok.closeCode == 0
+
+  test "each reserved bit, and all three, is refused with 1002":
+    for rsv in [0x40, 0x20, 0x10, 0x70]:
+      for nibble in DefinedNibbles:
+        var dec = initWsFrameDecoder()
+        checkpoint "rsv " & $rsv & " opcode " & $nibble
+        check dec.feedRaised(rawFrame(0x80 or rsv or nibble, "x")) == ""
+        check dec.closeCode == WsCloseProtocolError
+        check not dec.popMessage().complete
+
+  test "a reserved bit refuses the stream after the frames before it":
+    let mask: array[4, byte] = [byte 7, 7, 7, 7]
+    var dec = initWsFrameDecoder()
+    check dec.feedRaised(encodeWsClientFrame(wsOpText, "kept", mask) &
+                         rawFrame(0xC2, "compressed?") &
+                         encodeWsClientFrame(wsOpBinary, "dropped", mask)) == ""
+    check dec.closeCode == WsCloseProtocolError
+    let msgs = dec.drain()
+    check msgs.len == 1
+    if msgs.len == 1:
+      check msgs[0].payload == "kept"
+
+  test "every possible first byte: never raises, refused exactly when RFC 6455 says":
+    # All 256 values: FIN either way, every RSV combination, every nibble.
+    var refused = 0
+    for b0 in 0 .. 255:
+      var dec = initWsFrameDecoder()
+      checkpoint "first byte " & $b0
+      check dec.feedRaised(rawFrame(b0, "z")) == ""
+      let expectRefused = (b0 and 0x70) != 0 or
+                          (b0 and 0x0F) notin DefinedNibbles
+      if expectRefused:
+        inc refused
+        check dec.closeCode == WsCloseProtocolError
+        check not dec.popMessage().complete
+      else:
+        check dec.closeCode == 0
+        let m = dec.popMessage()
+        check m.complete and m.payload == "z"
+    # 2 FIN values x (8 RSV x 16 nibbles - 1 clear RSV x 6 defined) = 244.
+    check refused == 244
