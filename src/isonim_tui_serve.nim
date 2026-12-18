@@ -109,6 +109,20 @@ type
       ## The place where a deployment plugs in its own authentication check;
       ## see `AuthCheck`. `nil` (the default) admits every request, which is
       ## accepted only on a loopback address.
+    allowedOrigins*: seq[string]
+      ## Page origins, besides this bridge's own, that may open a WebSocket
+      ## here. A browser sends `Origin` on every WebSocket handshake and does
+      ## not apply the same-origin policy to it, so a page at any other
+      ## origin can otherwise connect to a loopback bridge and drive the
+      ## hosted app. An upgrade whose `Origin` is present and matches neither
+      ## an origin this server is serving — the scheme, host and bound port,
+      ## including the loopback spellings `localhost`, `127.0.0.1` and
+      ## `[::1]` — nor an entry here is answered `403 Forbidden` before the
+      ## protocol switch, and the hosted app is not started. A request with
+      ## no `Origin` header is not refused by this check. The check runs
+      ## whether or not `authCheck` is set; `authCheck` still decides every
+      ## request first. Entries are serialized origins (`http://host:port`,
+      ## `https://host`). Empty by default.
     staticDir*: string
     staticFiles*: seq[StaticFile]
       ## Consulted BEFORE `staticDir`. Empty by default, so a caller that only
@@ -394,18 +408,163 @@ proc handleWebSocketUpgrade(req: Request; cfg: ServeConfig) {.async.} =
   let child = cfg.launchApp()
   await bridgeOnce(req.client, child)
 
-proc handler(req: Request; cfg: ServeConfig) {.async.} =
-  # The authentication check comes first, ahead of the upgrade branch: a
-  # rejected WebSocket upgrade gets a plain HTTP 403 and never reaches the
-  # `101 Switching Protocols` reply or `launchApp`.
-  if cfg.authCheck != nil and not cfg.authCheck(req):
-    await req.respond(Http403, "forbidden")
-    return
-  let upgrade = readHeader(req.headers, "Upgrade")
-  if upgrade.toLowerAscii == "websocket":
-    await handleWebSocketUpgrade(req, cfg)
+# ---------------------------------------------------------------------------
+# WebSocket Origin
+# ---------------------------------------------------------------------------
+
+type
+  ParsedOrigin = object
+    ## One serialized origin (`scheme://host:port`). `ok` is false when the
+    ## text is not an origin — `null`, a path, a missing host.
+    ok: bool
+    scheme: string
+    host: string
+    port: int
+
+proc parsePortToken(token: string): int =
+  ## A decimal port in 1..65535, with no leading zero. 0 means "not a port":
+  ## `08765` must not compare equal to `8765`.
+  if token.len == 0 or token.len > 5: return 0
+  if token.len > 1 and token[0] == '0': return 0
+  var n = 0
+  for c in token:
+    if c notin {'0'..'9'}: return 0
+    n = n * 10 + (ord(c) - ord('0'))
+  if n < 1 or n > 65535: return 0
+  n
+
+proc defaultOriginPort(scheme: string): int =
+  ## The port a serialized origin omits. 0 means the scheme has none, so
+  ## the port has to be written out.
+  case scheme
+  of "http", "ws": 80
+  of "https", "wss": 443
+  else: 0
+
+proc schemeCharsOk(scheme: string): bool =
+  if scheme.len == 0: return false
+  for c in scheme:
+    if c notin {'a'..'z', '0'..'9', '+', '-', '.'}: return false
+  true
+
+proc parseOrigin(raw: string): ParsedOrigin =
+  ## Parse one origin. Scheme and host are lowercased; a missing port is
+  ## the scheme's default, so `http://host` and `http://host:80` are the
+  ## same origin. A single trailing slash is ignored. Anything that is not
+  ## one origin — a path, a query, a userinfo, an unbracketed IPv6 address,
+  ## the opaque origin `null` — comes back with `ok == false`, and a check
+  ## that requires a match then refuses it.
+  var s = raw.strip()
+  if s.len > 1 and s[^1] == '/':
+    s.setLen(s.len - 1)
+  let sep = s.find("://")
+  if sep <= 0: return
+  let scheme = s[0 ..< sep].toLowerAscii()
+  if not schemeCharsOk(scheme): return
+  let rest = s[sep + 3 .. ^1]
+  if rest.len == 0: return
+  if rest.contains({'/', '?', '#', '@', ' ', '\\', '\t'}): return
+  var host = ""
+  var portToken = ""
+  if rest[0] == '[':
+    let bracket = rest.find(']')
+    if bracket < 2: return
+    host = rest[1 ..< bracket].toLowerAscii()
+    if host.len == 0 or '[' in host or ']' in host: return
+    let after = rest[bracket + 1 .. ^1]
+    # Nothing after the brackets: the scheme's default port. A port is
+    # `:digits`. Anything else (`[::1]extra`, `[:]`) is not an origin.
+    if after.len > 0:
+      if after.len == 1 or after[0] != ':':
+        return
+      portToken = after[1 .. ^1]
   else:
-    await serveStatic(req, cfg)
+    let colons = rest.count(':')
+    if colons > 1:
+      # An IPv6 address belongs in brackets. Guessing where the port is
+      # would accept a spelling no browser sends and reject one it does.
+      return
+    elif colons == 1:
+      let colon = rest.find(':')
+      if colon <= 0: return
+      host = rest[0 ..< colon].toLowerAscii()
+      portToken = rest[colon + 1 .. ^1]
+    else:
+      host = rest.toLowerAscii()
+  if host.len == 0: return
+  let port =
+    if portToken.len == 0: defaultOriginPort(scheme)
+    else: parsePortToken(portToken)
+  if port == 0: return
+  ParsedOrigin(ok: true, scheme: scheme, host: host, port: port)
+
+proc originHost(address: string): string =
+  ## The host spelling of `address` inside an origin, or "" when `address`
+  ## is not one host. A wildcard (`""`, `0.0.0.0`, `::`) is every interface,
+  ## and a browser never puts that in `Origin`. An IPv6 address is bracketed.
+  let a = address.strip().toLowerAscii()
+  if a.len == 0 or a == "0.0.0.0" or a == "::" or a == "*":
+    return ""
+  if a[0] == '[':
+    if a[^1] != ']' or a.len < 3: return ""
+    return a
+  if ':' in a:
+    return "[" & a & "]"
+  a
+
+proc addUniqueHost(hosts: var seq[string]; address: string) =
+  let host = originHost(address)
+  if host.len == 0: return
+  for existing in hosts:
+    if existing == host: return
+  hosts.add(host)
+
+proc originsOf(cfg: ServeConfig; boundAddr: string;
+               boundPort: Port): seq[ParsedOrigin] =
+  ## The origins an upgrade may name: this server's own, then
+  ## `cfg.allowedOrigins`.
+  ##
+  ## Own means the scheme, host and port the bridge is serving on. The
+  ## scheme is `http` — this server does not speak TLS. The port is the
+  ## bound one, never `cfg.port`, which stays 0 when the kernel chose it.
+  ## The host is the address that was asked for and the address the socket
+  ## is bound to, plus the loopback spellings of that port (`localhost`,
+  ## `127.0.0.1`, `[::1]`): a page opened as `localhost` sends that origin
+  ## even when the socket is bound to `127.0.0.1`, and the connection
+  ## arrives there all the same.
+  var hosts: seq[string] = @[]
+  addUniqueHost(hosts, "localhost")
+  addUniqueHost(hosts, "127.0.0.1")
+  addUniqueHost(hosts, "::1")
+  addUniqueHost(hosts, cfg.address)
+  addUniqueHost(hosts, boundAddr)
+  for host in hosts:
+    let parsed = parseOrigin("http://" & host & ":" & $int(boundPort))
+    if parsed.ok: result.add(parsed)
+  for extra in cfg.allowedOrigins:
+    let parsed = parseOrigin(extra)
+    if parsed.ok: result.add(parsed)
+
+proc upgradeOriginAllowed(req: Request; cfg: ServeConfig; boundAddr: string;
+                          boundPort: Port): bool =
+  ## Whether this upgrade's `Origin` may proceed.
+  ##
+  ## No header: a non-browser client (a test, a command-line tool, another
+  ## process). Those clients are not the browser attack this check exists
+  ## for, and refusing them would break every one of them. A header that is
+  ## present has to be an allowed origin; an empty one, `null`, or a
+  ## foreign page is not.
+  if not req.headers.hasKey("Origin"):
+    return true
+  let presented = parseOrigin(readHeader(req.headers, "Origin"))
+  if not presented.ok:
+    return false
+  for allowed in originsOf(cfg, boundAddr, boundPort):
+    if presented.scheme == allowed.scheme and
+       presented.host == allowed.host and
+       presented.port == allowed.port:
+      return true
+  false
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -493,10 +652,36 @@ proc boundAddress*(s: Server): string =
   privateAccess(AsyncHttpServer)
   result = getLocalAddr(s.httpServer.socket)[0]
 
+proc handler(req: Request; server: Server) {.async.} =
+  # The authentication check comes first, ahead of the upgrade branch: a
+  # rejected WebSocket upgrade gets a plain HTTP 403 and never reaches the
+  # `101 Switching Protocols` reply or `launchApp`.
+  let cfg = server.cfg
+  if cfg.authCheck != nil and not cfg.authCheck(req):
+    await req.respond(Http403, "forbidden")
+    return
+  let upgrade = readHeader(req.headers, "Upgrade")
+  if upgrade.toLowerAscii == "websocket":
+    # ORIGIN, BEFORE THE PROTOCOL SWITCH. A browser sends `Origin` on every
+    # WebSocket handshake and does not apply the same-origin policy to it
+    # (RFC 6455 §10.2), so a page at any other origin open in this browser
+    # can otherwise connect to a loopback bridge and drive the hosted app.
+    # A present `Origin` that is not one of this server's own origins, and
+    # not listed in `allowedOrigins`, is a 403 here: no `101`, and
+    # `launchApp` is not called. The check runs whether or not `authCheck`
+    # is set; the check above still decides the request first.
+    if not upgradeOriginAllowed(req, cfg, server.boundAddress(),
+                                server.boundPort()):
+      await req.respond(Http403, "forbidden")
+      return
+    await handleWebSocketUpgrade(req, cfg)
+  else:
+    await serveStatic(req, cfg)
+
 proc acceptLoop*(s: Server) {.async.} =
   ## Accept forever. `listen` must have been called.
   proc cb(req: Request) {.async.} =
-    await handler(req, s.cfg)
+    await handler(req, s)
   while true:
     await s.httpServer.acceptRequest(cb)
 

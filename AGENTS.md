@@ -159,6 +159,10 @@ tests/
   test_serve_binds_loopback_by_default.nim
                                      # loopback default, non-loopback
                                      # refusal, authCheck, CLI
+  test_serve_refuses_foreign_origin.nim
+                                     # foreign Origin refused; own
+                                     # origins, no Origin, and
+                                     # allowedOrigins accepted
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
                                      # length bounds, opcode and
@@ -224,6 +228,23 @@ upgrade included, before anything else handles it. `false` answers
 check of its own. Loopback by default; listening on other interfaces
 requires an authentication check.
 
+`allowedOrigins` lists page origins, besides the bridge's own, that may
+open a WebSocket to it. A browser sends `Origin` on every WebSocket
+handshake and does not apply the same-origin policy to that handshake, so
+any other page open in the same browser could otherwise connect to a
+loopback bridge and drive the hosted app. An upgrade whose `Origin` header
+is present and is neither an origin the bridge is serving — the scheme,
+host and port it is bound on, including `localhost`, `127.0.0.1` and
+`[::1]` for that port — nor an entry of `allowedOrigins` is answered
+`403 Forbidden` before the protocol switch, and the hosted app is not
+started. The check runs whether or not `authCheck` is configured;
+`authCheck` still decides every request as before. A request with no
+`Origin` header (a non-browser client, a test, a command-line tool) is
+not refused by this check. Entries are serialized origins such as
+`https://app.example` or `http://pages.example:8443`. Empty by default.
+The command line does not set the list: a server it starts allows only
+its own origins.
+
 `staticFiles` is consulted before `staticDir`, so an embedded page
 cannot be shadowed by a same-named file in the working directory.
 `boundPort` is meaningful only after `listen` — `ServeConfig.port`
@@ -232,8 +253,9 @@ still reads `0`.
 ## Specs
 
 This document is the library's specification: the packet wire shape, the
-bridge's child-process contract, the bind and authentication policy and the
-embedding API described above are what the suites under `tests/` hold it to.
+bridge's child-process contract, the bind, authentication and WebSocket
+origin policy and the embedding API described above are what the suites
+under `tests/` hold it to.
 The packet format is the one isonim-tui's packet driver
 (`isonim_tui/drivers/web_driver.nim`) speaks; `packet.nim` re-implements it
 rather than importing it. The repository's own conventions (the `just`
