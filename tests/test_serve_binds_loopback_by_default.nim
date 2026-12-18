@@ -24,13 +24,17 @@
 ##      loopback "listening on" line.
 ##   5. `isLoopbackAddress` accepts 127.0.0.0/8, `::1` and `localhost`, and
 ##      nothing else.
+##   6. The port the refusal checks probe is one `pickPortFreeOn` proved
+##      free on both wildcards (`0.0.0.0` and, when IPv6 is available,
+##      `::`). A port held only on IPv6 (`[::]:P` with `IPV6_V6ONLY`) is
+##      never the one it returns.
 ##
 ## Real stack, no mocks: the production server object in-process, real
 ## sockets, a real child process (`cat`) as the hosted app, and the real
 ## CLI binary compiled from `src/`.
 
-import std/[asyncdispatch, asynchttpserver, asyncnet, base64, net, os, osproc,
-            streams, strutils, times, unittest]
+import std/[asyncdispatch, asynchttpserver, asyncnet, base64, nativesockets,
+            net, os, osproc, streams, strutils, times, unittest]
 
 import isonim_tui_serve
 
@@ -83,6 +87,92 @@ proc ipv6LoopbackAvailable(): bool =
     result = portIsFree(Port(0), "::1", Domain.AF_INET6)
   except CatchableError:
     result = false
+
+const PickPortFreeOnAttempts = 64
+  ## How many ports `pickPortFreeOn` tries before it gives up. The kernel
+  ## already hands out a port free on both families, so the re-check below
+  ## rarely fails; the bound only turns a host with no such port into an
+  ## error instead of a loop.
+
+proc pickDualStackPort(): Port =
+  ## Bind a socket to port 0 on the IPv6 wildcard and read the port back.
+  ## On Linux and macOS the socket is dual-stack by default (IPV6_V6ONLY
+  ## off), so it conflicts with a holder of the port on either family, and
+  ## the kernel picks a port free on both. Where the default differs, the
+  ## caller's re-check of both families still decides.
+  let s = newSocket(Domain.AF_INET6)
+  try:
+    s.bindAddr(Port(0), "::")
+    result = s.getLocalAddr()[1]
+  finally:
+    s.close()
+
+proc pickPortFreeOn(ipv6: bool; attempts = PickPortFreeOnAttempts): int =
+  ## `freePort`, for a test that later asserts the port is still free on
+  ## every address family it checks. `freePort` proves the port free on
+  ## IPv4 loopback only. IPv4 and IPv6 ports are separate namespaces, so
+  ## another process on the host can already hold that port on IPv6, and
+  ## a later "still free on `::`" check would then fail although the
+  ## server bound nothing. Retrying `freePort` does not help: the kernel
+  ## can keep handing back the same port. With `ipv6`, the kernel picks
+  ## the port for a dual-stack socket instead, and the port is returned
+  ## only once binds on both the IPv4 (`0.0.0.0`) and the IPv6 (`::`)
+  ## wildcard succeed. Raises `OSError` when `attempts` ports were not
+  ## enough.
+  for _ in 0 ..< attempts:
+    let p = if ipv6: pickDualStackPort() else: freePort()
+    if portIsFree(p, "0.0.0.0") and
+        (not ipv6 or portIsFree(p, "::", Domain.AF_INET6)):
+      return int(p)
+  raise newException(OSError, "pickPortFreeOn: no port free on both " &
+    "the IPv4 and the IPv6 wildcard after " & $attempts & " attempts")
+
+when not defined(windows):
+  let Ipv6V6Only {.importc: "IPV6_V6ONLY", header: "<netinet/in.h>".}: cint
+
+when not defined(windows):
+  proc bindIpv6Only(port: Port): Socket =
+    ## Bind `[::]:port` with `IPV6_V6ONLY`, so the same number stays free
+    ## on IPv4. A dual-stack bind of that port would take both families
+    ## and hide the collision this test builds.
+    let s = newSocket(Domain.AF_INET6)
+    setSockOptInt(getFd(s), int(toInt(IPPROTO_IPV6)), int(Ipv6V6Only), 1)
+    s.bindAddr(port, "::")
+    result = s
+
+  proc closeSockets(sockets: seq[Socket]) =
+    for s in sockets:
+      s.close()
+
+when defined(linux):
+  let EaddrInUse {.importc: "EADDRINUSE", header: "<errno.h>".}: cint
+
+when defined(linux):
+  proc ephemeralRange(): tuple[lo, hi: int] =
+    ## The range `bind` of port 0 draws from. Read at run time: a host
+    ## can narrow it, and a hard-coded copy would reserve the wrong ports.
+    let parts = readFile("/proc/sys/net/ipv4/ip_local_port_range").strip().split()
+    doAssert parts.len == 2, "unexpected ip_local_port_range"
+    (parseInt(parts[0]), parseInt(parts[1]))
+
+  proc holdOtherEphemeralPorts(exceptPort: int): seq[Socket] =
+    ## Bind every ephemeral port except `exceptPort` on 127.0.0.1, and
+    ## return the sockets that hold them. A following IPv4 `bind` of
+    ## port 0 then has only `exceptPort` left, which is the collision a
+    ## busy host produces by chance when that port is already taken on
+    ## IPv6. Ports already taken are left to their owner.
+    let (lo, hi) = ephemeralRange()
+    for port in lo .. hi:
+      if port == exceptPort: continue
+      let s = newSocket()
+      try:
+        s.bindAddr(Port(port), "127.0.0.1")
+        result.add(s)
+      except OSError as e:
+        s.close()
+        if int32(e.errorCode) != int32(EaddrInUse):
+          closeSockets(result)
+          raise
 
 const NonLoopbackForms = ["", "0.0.0.0", "::", "10.0.0.1", "192.0.2.1",
                           "2001:db8::1", "example.invalid"]
@@ -241,7 +331,10 @@ suite "isonim-tui-serve: binds loopback by default":
       let probeV6 = ipv6LoopbackAvailable()
       for address in NonLoopbackForms:
         checkpoint("address: \"" & address & "\"")
-        let port = freePort()
+        # The port must start free on every family checked below, or a
+        # port another process holds on IPv6 would fail the "still free"
+        # check although the server bound nothing.
+        let port = Port(pickPortFreeOn(ipv6 = probeV6))
         let server = newServer(ServeConfig(port: port, address: address))
         expect NonLoopbackBindError:
           server.listen()
@@ -265,6 +358,41 @@ suite "isonim-tui-serve: binds loopback by default":
           served.callback = proc () = discard
           server.close()
         check portIsFree(port, "0.0.0.0")
+
+  test "test_pick_port_free_on_skips_port_held_only_on_ipv6":
+    ## A port held on IPv6 alone (`[::]:P` with `IPV6_V6ONLY`) must not
+    ## come back from the picker. The refusal test then checks that same
+    ## port is still free on `::`, and would fail although the server
+    ## bound nothing. On Linux the rest of the ephemeral range is held
+    ## on IPv4, so the kernel's port-0 allocation has to return P: the
+    ## old IPv4-only picker fails on every run, not only on a busy host.
+    when defined(windows):
+      skip()
+    else:
+      if not ipv6LoopbackAvailable():
+        skip()
+      else:
+        let held = freePort()
+        let v6 = bindIpv6Only(held)
+        var reserved: seq[Socket]
+        try:
+          check portIsFree(held, "127.0.0.1")
+          check portIsFree(held, "0.0.0.0")
+          check not portIsFree(held, "::", Domain.AF_INET6)
+          when defined(linux):
+            reserved = holdOtherEphemeralPorts(int(held))
+            # The IPv4 allocator now has nothing to hand out but P.
+            check freePort() == held
+          let chosen =
+            try:
+              pickPortFreeOn(ipv6 = true)
+            except OSError:
+              -1
+          checkpoint("picker returned " & $chosen & " held " & $int(held))
+          check chosen != int(held)
+        finally:
+          closeSockets(reserved)
+          v6.close()
 
   test "test_serve_loopback_forms_start_without_auth_check":
     when defined(windows):
