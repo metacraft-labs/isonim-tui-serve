@@ -130,6 +130,12 @@
 ##     compiles and runs the CLI from ``src`` at run time, so it shares the
 ##     bridge pool and declares ``src``. ``when defined(windows): skip()``
 ##     per socket test.
+##   * ``test_serve_bounded_request_body`` — request bodies within
+##     ``MaxRequestBody``: chunked and ``Content-Length`` bodies past the
+##     cap, and over-long chunk-size lines, are a 413 from the size alone;
+##     bodies within it are served. Binds real sockets, and compiles and
+##     runs the CLI from ``src`` at run time, so it shares the bridge pool
+##     and declares ``src``. ``when defined(windows): skip()`` per test.
 ##   * ``test_nimcache_is_worktree_local`` — the worktree-local nimcache
 ##     contract of the repo-root ``config.nims``. It probes the real
 ##     compiler with ``nim dump`` (config evaluation only: no compile, no
@@ -267,6 +273,12 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   # bridge pool and declares ``src`` as a run-time input.
   ServeTestSpec(source: "tests/test_serve_launch_token.nim",
     binary: "build/test-bin/test_serve_launch_token",
+    pool: bridgePool, runtimeInputs: @["src"]),
+  # Request bodies within ``MaxRequestBody``. Binds real sockets and
+  # compiles and runs the CLI from ``src`` (``nim`` at run time), so it
+  # shares the bridge pool and declares ``src`` as a run-time input.
+  ServeTestSpec(source: "tests/test_serve_bounded_request_body.nim",
+    binary: "build/test-bin/test_serve_bounded_request_body",
     pool: bridgePool, runtimeInputs: @["src"]),
   # The worktree-local nimcache contract (``config.nims``): probes the real
   # compiler with ``nim dump`` (config evaluation only, no compile, no
