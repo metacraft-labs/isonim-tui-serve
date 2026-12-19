@@ -36,6 +36,13 @@
 ##      are each a 403.
 ##   9. A wildcard bind (which needs `authCheck`) still enforces the check,
 ##      and the wildcard address is not an allowed origin.
+##  10. With `ServeConfig.onConnection` in place of a hosted app, the same
+##      upgrade checks hold: a foreign `Origin`, a missing or wrong launch
+##      token, and a rejecting `authCheck` are each refused before the
+##      `101`, and the handler is not called; an allowed upgrade reaches
+##      the handler (and not `launchApp`, when both are set), whose frames
+##      the client receives. A handler that raises has its socket closed,
+##      and the server still serves the next upgrade.
 ##
 ## Real stack, no mocks: the production server object in-process, real
 ## sockets, and `cat` as the hosted app so a refused upgrade that started
@@ -495,3 +502,158 @@ suite "isonim-tui-serve: Origin spellings that are not one own origin":
       finally:
         server.close()
         pumpDispatcher(300)
+
+# ---------------------------------------------------------------------------
+# The connection hook
+# ---------------------------------------------------------------------------
+
+const HookGreeting = "from the connection hook"
+
+type HookCount = ref object
+  calls: int
+  raises: bool
+
+proc hookConfig(count: Count; hooked: HookCount): ServeConfig =
+  ## `baseConfig` with a connection hook. `launchApp` stays set, so a
+  ## launch would show that the hook was not used.
+  result = configWithAuth(count)
+  result.onConnection = proc (client: AsyncSocket): Future[void] {.async,
+                                                       closure, gcsafe.} =
+    inc hooked.calls
+    if hooked.raises:
+      raise newException(IOError, "the hook failed")
+    await client.send(encodeWsBinaryFrame(HookGreeting))
+    await client.send(encodeWsCloseFrame(1000))
+    client.close()
+
+proc upgradeOffering(port: Port; protocols: string;
+                     origin = ""): string =
+  result = "GET / HTTP/1.1\r\nHost: 127.0.0.1:" & $int(port) & "\r\n" &
+    "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
+    "Sec-WebSocket-Key: " & encode("0123456789abcdef") & "\r\n" &
+    "Sec-WebSocket-Version: 13\r\n"
+  if protocols.len > 0:
+    result.add("Sec-WebSocket-Protocol: " & protocols & "\r\n")
+  if origin.len > 0:
+    result.add("Origin: " & origin & "\r\n")
+  result.add("\r\n")
+
+proc readToClose(port: Port; request: string): string =
+  ## Everything the server sends for `request` until it closes.
+  let sock = waitFor asyncnet.dial("127.0.0.1", port)
+  waitFor sock.send(request)
+  let fd = AsyncFD(getFd(sock))
+  while true:
+    let chunk = recvSome(fd)
+    if not waitFor withTimeout(chunk, ReplyTimeoutMs):
+      chunk.callback = proc () = discard
+      break
+    let data = chunk.read()
+    if data.len == 0:
+      break
+    result.add(data)
+  sock.close()
+
+suite "isonim-tui-serve: the connection hook passes the same checks":
+
+  test "test_serve_connection_hook_receives_an_allowed_upgrade":
+    when defined(windows):
+      skip()
+    else:
+      let count = Count(allow: true)
+      let hooked = HookCount()
+      let server = startServer(hookConfig(count, hooked))
+      let port = server.boundPort()
+      let own = "http://127.0.0.1:" & $int(port)
+      let reply = readToClose(port, upgradeOffering(port,
+        launchTokenProtocolHeader(serverToken), own))
+      check statusLine(reply) == "HTTP/1.1 101 Switching Protocols"
+      check "Sec-WebSocket-Protocol: " & BridgeSubprotocol in reply
+      check serverToken notin reply
+      var decoder = initWsFrameDecoder()
+      decoder.feed(reply[reply.find("\r\n\r\n") + 4 .. ^1])
+      let msg = decoder.popMessage()
+      check msg.payload == HookGreeting
+      check hooked.calls == 1
+      check count.launches == 0
+      check count.checks == 1
+      server.close()
+
+  test "test_serve_connection_hook_path_refuses_a_foreign_origin":
+    when defined(windows):
+      skip()
+    else:
+      let count = Count(allow: true)
+      let hooked = HookCount()
+      let server = startServer(hookConfig(count, hooked))
+      let port = server.boundPort()
+      let reply = readToClose(port, upgradeOffering(port,
+        launchTokenProtocolHeader(serverToken), "http://evil.example"))
+      check statusLine(reply) == "HTTP/1.1 403 Forbidden"
+      check "Sec-WebSocket-Accept" notin reply
+      pumpDispatcher(100)
+      check hooked.calls == 0
+      check count.launches == 0
+      server.close()
+
+  test "test_serve_connection_hook_path_refuses_without_the_launch_token":
+    when defined(windows):
+      skip()
+    else:
+      let count = Count(allow: true)
+      let hooked = HookCount()
+      let server = startServer(hookConfig(count, hooked))
+      let port = server.boundPort()
+      let own = "http://127.0.0.1:" & $int(port)
+      var wrong = serverToken
+      wrong[0] = (if wrong[0] == 'a': 'b' else: 'a')
+      for protocols in ["", BridgeSubprotocol,
+                        launchTokenProtocolHeader(wrong)]:
+        checkpoint("offered: " & protocols)
+        for origin in ["", own]:
+          let reply = readToClose(port, upgradeOffering(port, protocols,
+                                                        origin))
+          check statusLine(reply) == "HTTP/1.1 401 Unauthorized"
+          check "Sec-WebSocket-Accept" notin reply
+      pumpDispatcher(100)
+      check hooked.calls == 0
+      check count.launches == 0
+      server.close()
+
+  test "test_serve_connection_hook_path_runs_the_auth_check":
+    when defined(windows):
+      skip()
+    else:
+      let count = Count(allow: false)
+      let hooked = HookCount()
+      let server = startServer(hookConfig(count, hooked))
+      let port = server.boundPort()
+      let reply = readToClose(port, upgradeOffering(port,
+        launchTokenProtocolHeader(serverToken)))
+      check statusLine(reply) == "HTTP/1.1 403 Forbidden"
+      pumpDispatcher(100)
+      check count.checks == 1
+      check hooked.calls == 0
+      server.close()
+
+  test "test_serve_connection_hook_that_raises_is_contained":
+    when defined(windows):
+      skip()
+    else:
+      let count = Count(allow: true)
+      let hooked = HookCount(raises: true)
+      let server = startServer(hookConfig(count, hooked))
+      let port = server.boundPort()
+      let first = readToClose(port, upgradeOffering(port,
+        launchTokenProtocolHeader(serverToken)))
+      check statusLine(first) == "HTTP/1.1 101 Switching Protocols"
+      check hooked.calls == 1
+      hooked.raises = false
+      let second = readToClose(port, upgradeOffering(port,
+        launchTokenProtocolHeader(serverToken)))
+      check statusLine(second) == "HTTP/1.1 101 Switching Protocols"
+      check HookGreeting in second
+      check hooked.calls == 2
+      check count.launches == 0
+      server.close()
+
