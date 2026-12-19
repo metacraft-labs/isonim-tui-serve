@@ -16,7 +16,8 @@
 ##     them to the hosted child app's stdin.
 ##
 ## Hand-rolled RFC 6455 framing (sec 5). The HTTP/Upgrade handshake
-## reuses `std/asynchttpserver`. We do not implement compression
+## reuses `std/asynchttpserver` to bind, accept and answer; requests are
+## read by `isonim_tui_serve/http_request.nim`, with bounded bodies. We do not implement compression
 ## extensions, fragmented messages > 1 frame, or TLS — this is a
 ## development-time bridge, not a production-edge gateway.
 ##
@@ -32,8 +33,9 @@ import std/sha1 as sha1Mod
 import ./isonim_tui_serve/packet
 import ./isonim_tui_serve/wsframe
 import ./isonim_tui_serve/story_dispatch
+import ./isonim_tui_serve/http_request
 
-export packet, wsframe, story_dispatch
+export packet, wsframe, story_dispatch, http_request
 
 const
   WebSocketGuid* = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -803,11 +805,18 @@ proc handler(req: Request; server: Server) {.async.} =
     await serveStatic(req, cfg)
 
 proc acceptLoop*(s: Server) {.async.} =
-  ## Accept forever. `listen` must have been called.
+  ## Accept forever. `listen` must have been called. Each connection's
+  ## requests are read by `serveConnection` (`http_request.nim`), which
+  ## bounds every body by `MaxRequestBody` and ends only its own
+  ## connection on an error.
   proc cb(req: Request) {.async.} =
     await handler(req, s)
+  # `asynchttpserver` keeps its socket private; `privateAccess` reads the
+  # same socket its own `acceptRequest` accepts on.
+  privateAccess(AsyncHttpServer)
   while true:
-    await s.httpServer.acceptRequest(cb)
+    let (address, client) = await s.httpServer.socket.acceptAddr()
+    asyncCheck serveConnection(client, address, cb)
 
 proc serve*(s: Server) {.async.} =
   ## Block-forever serve loop. Run it with `waitFor`.

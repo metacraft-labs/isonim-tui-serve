@@ -26,6 +26,19 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   the opcode, the reserved bits and the length are each checked as
   integers before any of them is converted, so a malformed header
   ends only its own connection, never the server.
+- **Bounded request bodies.** The server reads each request itself
+  (`src/isonim_tui_serve/http_request.nim`, `serveConnection`);
+  `std/asynchttpserver` only binds, accepts and answers. A body,
+  `Content-Length` or chunked, may carry at most `MaxRequestBody`,
+  64 KiB. A chunk's size line (at most `MaxChunkSizeLine`, 1024
+  bytes) is checked against what is left of the cap before any of
+  the chunk is read, and a body or size line past its cap is answered
+  `413`. A size that is not hexadecimal, or `Content-Length` together
+  with `Transfer-Encoding`, is `400`; a transfer coding other than
+  `chunked` is `501`; request and header lines are at most
+  `MaxRequestLine` (8 KiB, else `413`) and `MaxHeaderCount` (100, else
+  `431`). A refusal closes its connection only, and an error while one
+  connection is served ends that connection, never the server.
 - Self-contained packet codec (`src/isonim_tui_serve/packet.nim`) —
   the same `D`/`M`/`P` 1-byte-type + 4-byte-BE-length wire shape
   that `isonim-tui/drivers/web_driver.nim` speaks.
@@ -157,6 +170,8 @@ src/
   isonim_tui_serve.nim                # public top-level — async server + handlers
   isonim_tui_serve/packet.nim         # packet (D/M/P) framing
   isonim_tui_serve/wsframe.nim        # RFC 6455 frame codec
+  isonim_tui_serve/http_request.nim   # HTTP/1.1 request reader with
+                                     # bounded bodies
 tests/
   test_serve_packet_bridge.nim        # spawn server, websocket client,
                                      # real subprocess
@@ -174,6 +189,9 @@ tests/
                                      # launch token refused, with it
                                      # accepted; the CLI's token file,
                                      # pipe and terminal output
+  test_serve_bounded_request_body.nim # chunked and Content-Length
+                                     # bodies past the cap refused
+                                     # (413), within it served
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
                                      # length bounds, opcode and
@@ -306,9 +324,9 @@ still reads `0`.
 ## Specs
 
 This document is the library's specification: the packet wire shape, the
-bridge's child-process contract, the bind, authentication, launch-token
-and WebSocket origin policy and the embedding API described above are what
-the suites under `tests/` hold it to.
+bridge's child-process contract, the request-body bounds, the bind,
+authentication, launch-token and WebSocket origin policy and the embedding
+API described above are what the suites under `tests/` hold it to.
 The packet format is the one isonim-tui's packet driver
 (`isonim_tui/drivers/web_driver.nim`) speaks; `packet.nim` re-implements it
 rather than importing it. The repository's own conventions (the `just`
