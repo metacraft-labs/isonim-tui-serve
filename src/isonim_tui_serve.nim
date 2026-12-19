@@ -33,9 +33,10 @@ import std/sha1 as sha1Mod
 import ./isonim_tui_serve/packet
 import ./isonim_tui_serve/wsframe
 import ./isonim_tui_serve/story_dispatch
+import ./isonim_tui_serve/token_file
 import ./isonim_tui_serve/http_request
 
-export packet, wsframe, story_dispatch, http_request
+export packet, wsframe, story_dispatch, token_file, http_request
 
 const
   WebSocketGuid* = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -76,6 +77,17 @@ type
     ## Launches the hosted app. Returns a Process whose stdin/stdout
     ## carry the packet stream. The server takes ownership and ships
     ## bytes between it and the websocket peer.
+
+  ConnectionHandler* = proc (client: AsyncSocket): Future[void] {.closure,
+                                                               gcsafe.}
+    ## Takes over one accepted WebSocket connection, for a program that
+    ## serves the stream itself instead of hosting an app process (see
+    ## `ServeConfig.onConnection`). Called after the `101` reply has been
+    ## sent, so every check the server applies to an upgrade has passed.
+    ## `client` then carries RFC 6455 frames in both directions (the
+    ## `wsframe` module reads and writes them); the handler owns it and
+    ## closes it when it is done. A handler that raises has the socket
+    ## closed for it, and the server keeps serving.
 
   AuthCheck* = proc (req: Request): bool {.closure, gcsafe.}
     ## Decides whether one incoming HTTP request may be served. Called for
@@ -145,6 +157,11 @@ type
       ## Consulted BEFORE `staticDir`. Empty by default, so a caller that only
       ## sets `staticDir` behaves exactly as before.
     launchApp*: AppLauncher
+    onConnection*: ConnectionHandler
+      ## Used instead of `launchApp` when set: each accepted WebSocket
+      ## connection is handed to it. The upgrade passes through the same
+      ## checks either way (`authCheck`, the `Origin` check and the launch
+      ## token), and an upgrade that fails one never reaches it.
 
   Server* = ref object
     cfg: ServeConfig
@@ -155,6 +172,10 @@ type
 # ---------------------------------------------------------------------------
 # Handshake
 # ---------------------------------------------------------------------------
+
+static:
+  # `token_file` checks a leftover file's text against this length.
+  doAssert LaunchTokenHexLen == 2 * LaunchTokenBytes
 
 proc mintLaunchToken(): string =
   ## `LaunchTokenBytes` bytes from the operating system's CSPRNG, as
@@ -434,8 +455,9 @@ proc serveStatic(req: Request; cfg: ServeConfig) {.async.} =
 
 proc handleWebSocketUpgrade(req: Request; cfg: ServeConfig;
                             selectProtocol: bool) {.async.} =
-  ## Complete the RFC 6455 handshake, then bridge to a freshly-spawned
-  ## child app process. `selectProtocol`: the client offered
+  ## Complete the RFC 6455 handshake, then hand the socket to
+  ## `cfg.onConnection`, or bridge it to a freshly-spawned child app
+  ## process. `selectProtocol`: the client offered
   ## `BridgeSubprotocol`, so the reply selects it (a browser that offered
   ## subprotocols fails a reply that selects none). The token entry is
   ## never selected, so the reply does not carry it.
@@ -453,6 +475,12 @@ proc handleWebSocketUpgrade(req: Request; cfg: ServeConfig;
   resp.add("\r\n")
   await req.client.send(resp)
   # The connection has now left the HTTP layer; we own the socket.
+  if cfg.onConnection != nil:
+    try:
+      await cfg.onConnection(req.client)
+    except CatchableError:
+      try: req.client.close() except CatchableError: discard
+    return
   if cfg.launchApp == nil:
     try: req.client.close() except CatchableError: discard
     return
@@ -771,7 +799,7 @@ proc pageUrl*(s: Server): string =
 proc handler(req: Request; server: Server) {.async.} =
   # The authentication check comes first, ahead of the upgrade branch: a
   # rejected WebSocket upgrade gets a plain HTTP 403 and never reaches the
-  # `101 Switching Protocols` reply or `launchApp`.
+  # `101 Switching Protocols` reply, `launchApp` or `onConnection`.
   let cfg = server.cfg
   if cfg.authCheck != nil and not cfg.authCheck(req):
     await req.respond(Http403, "forbidden")
@@ -784,8 +812,9 @@ proc handler(req: Request; server: Server) {.async.} =
     # can otherwise connect to a loopback bridge and drive the hosted app.
     # A present `Origin` that is not one of this server's own origins, and
     # not listed in `allowedOrigins`, is a 403 here: no `101`, and
-    # `launchApp` is not called. The check runs whether or not `authCheck`
-    # is set; the check above still decides the request first.
+    # neither `launchApp` nor `onConnection` is called. The check runs
+    # whether or not `authCheck` is set; the check above still decides the
+    # request first.
     if not upgradeOriginAllowed(req, cfg, server.boundAddress(),
                                 server.boundPort()):
       await req.respond(Http403, "forbidden")
@@ -793,7 +822,7 @@ proc handler(req: Request; server: Server) {.async.} =
     # THE LAUNCH TOKEN, BEFORE THE PROTOCOL SWITCH: exactly one offered
     # `isonim-tui-serve.token.<token>` subprotocol, equal to this server's
     # `launchToken` (compared in constant time). Anything else is a 401
-    # here: no `101`, and `launchApp` is not called. It runs after
+    # here: no `101`, and no `launchApp` or `onConnection`. It runs after
     # `authCheck` and the `Origin` check, which it does not replace.
     let offered = offeredProtocols(req)
     if not upgradeTokenAccepted(offered, server.token):
@@ -866,90 +895,6 @@ its fragment is printed for a local human to open, unless --no-print-url is
 given. Otherwise the token is written only to the --token-file.
 """
 
-  var tokenFileC: cstring = nil
-    ## The token file this process created, for the signal handlers.
-
-  var O_NOFOLLOW {.importc, header: "<fcntl.h>".}: cint
-  var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
-  var LOCK_NB {.importc, header: "<sys/file.h>".}: cint
-  proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
-
-  proc removeTokenFileAndExit(sig: cint) {.noconv.} =
-    # Async-signal-safe only: `unlink` and `_exit`.
-    if tokenFileC != nil:
-      discard posix.unlink(tokenFileC)
-    exitnow(128 + sig)
-
-  proc refuseTokenFile(path, why: string) {.noreturn.} =
-    quit("isonim-tui-serve: refusing the token file " & path & ": " & why, 1)
-
-  proc looksLikeTokenFile(fd: cint): bool =
-    ## Exactly `2 * LaunchTokenBytes` lowercase hex digits and a newline.
-    var buf = newString(2 * LaunchTokenBytes + 2)
-    let n = posix.pread(fd, addr buf[0], buf.len, 0)
-    if n != 2 * LaunchTokenBytes + 1: return false
-    for i in 0 ..< 2 * LaunchTokenBytes:
-      if buf[i] notin {'0'..'9', 'a'..'f'}: return false
-    buf[2 * LaunchTokenBytes] == '\n'
-
-  proc defaultTokenFile(): string =
-    let dir = getEnv("XDG_RUNTIME_DIR")
-    if dir.len == 0:
-      quit("isonim-tui-serve: --token-file without a path needs " &
-           "$XDG_RUNTIME_DIR", 1)
-    dir / ("isonim-tui-serve-" & $getCurrentProcessId() & ".token")
-
-  proc writeTokenFile(path, token: string): cint =
-    ## Write `token` to `path`, mode 0600, and return the descriptor, which
-    ## holds an exclusive `flock` for as long as this process runs (it is
-    ## close-on-exec, so no hosted app inherits it).
-    ##
-    ## A new file is created with `O_CREAT | O_EXCL`, which refuses any
-    ## existing path, a symlink included. An existing path is reused only
-    ## when it is a token file left by a server that no longer runs:
-    ## opened without following a symlink, a regular file of this user with
-    ## one link, holding nothing but a token, and with no lock on it (a
-    ## running server holds one; the kernel drops it when that process ends,
-    ## however it ends). Anything else is refused.
-    var fd = posix.open(path.cstring,
-                        O_RDWR or O_CREAT or O_EXCL or O_CLOEXEC,
-                        Mode(0o600))
-    if fd < 0:
-      if osLastError() != OSErrorCode(EEXIST):
-        refuseTokenFile(path, osErrorMsg(osLastError()))
-      fd = posix.open(path.cstring, O_RDWR or O_NOFOLLOW or O_CLOEXEC or
-                      O_NONBLOCK)
-      if fd < 0:
-        refuseTokenFile(path, "it exists (" & osErrorMsg(osLastError()) & ")")
-      var st: Stat
-      if fstat(fd, st) != 0 or not S_ISREG(st.st_mode) or
-         st.st_uid != geteuid() or st.st_nlink != 1 or
-         not looksLikeTokenFile(fd):
-        discard posix.close(fd)
-        refuseTokenFile(path, "it exists and is not a stale token file")
-      if flock(fd, LOCK_EX or LOCK_NB) != 0:
-        discard posix.close(fd)
-        refuseTokenFile(path, "a running server holds it")
-      if ftruncate(fd, 0) != 0:
-        discard posix.close(fd)
-        refuseTokenFile(path, osErrorMsg(osLastError()))
-    elif flock(fd, LOCK_EX or LOCK_NB) != 0:
-      discard posix.close(fd)
-      discard posix.unlink(path.cstring)
-      refuseTokenFile(path, "cannot lock it")
-    let text = token & "\n"
-    var off = 0
-    while off < text.len:
-      let w = posix.pwrite(fd, unsafeAddr text[off], text.len - off, Off(off))
-      if w < 0:
-        if osLastError() == OSErrorCode(EINTR): continue
-        discard posix.close(fd)
-        discard posix.unlink(path.cstring)
-        quit("isonim-tui-serve: cannot write the token file " & path, 1)
-      off += int(w)
-    discard fchmod(fd, Mode(0o600))
-    fd
-
   proc main() =
     var port = 8765
     var address = DefaultAddress
@@ -990,7 +935,10 @@ given. Otherwise the token is written only to the --token-file.
     if appCmd.len == 0:
       quit("--app <command> is required", 1)
     if wantTokenFile and tokenFile.len == 0:
-      tokenFile = defaultTokenFile()
+      try:
+        tokenFile = defaultLaunchTokenFile("isonim-tui-serve")
+      except TokenFileError as e:
+        quit("isonim-tui-serve: --token-file: " & e.msg, 1)
     let parts = appCmd.split(' ')
     let exe = parts[0]
     let args = if parts.len > 1: parts[1 ..^ 1] else: @[]
@@ -1022,14 +970,10 @@ given. Otherwise the token is written only to the --token-file.
     # The token file exists before the listening line is printed, so a
     # supervisor that waits for that line can read it at once.
     if tokenFile.len > 0:
-      discard writeTokenFile(tokenFile, s.launchToken())
-      tokenFileC = cast[cstring](allocShared0(tokenFile.len + 1))
-      copyMem(tokenFileC, unsafeAddr tokenFile[0], tokenFile.len)
-      var action: Sigaction
-      action.sa_handler = removeTokenFileAndExit
-      discard sigemptyset(action.sa_mask)
-      for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT]:
-        discard sigaction(sig, action, nil)
+      try:
+        publishLaunchToken(tokenFile, s.launchToken())
+      except TokenFileError as e:
+        quit("isonim-tui-serve: " & e.msg, 1)
     let bound = s.boundAddress()
     let host = if ':' in bound: "[" & bound & "]" else: bound
     # Token-free: this line is for supervisors and logs.
@@ -1045,6 +989,5 @@ given. Otherwise the token is written only to the --token-file.
       waitFor s.acceptLoop()
     finally:
       # An error out of the accept loop ends the server: the file goes too.
-      if tokenFile.len > 0:
-        discard posix.unlink(tokenFile.cstring)
+      removeLaunchTokenFile()
   main()

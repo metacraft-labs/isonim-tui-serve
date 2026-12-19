@@ -177,6 +177,8 @@ src/
   isonim_tui_serve.nim                # public top-level — async server + handlers
   isonim_tui_serve/packet.nim         # packet (D/M/P) framing
   isonim_tui_serve/wsframe.nim        # RFC 6455 frame codec
+  isonim_tui_serve/token_file.nim     # the launch token file
+                                     # (`--token-file`)
   isonim_tui_serve/http_request.nim   # HTTP/1.1 request reader with
                                      # bounded bodies
 tests/
@@ -191,7 +193,8 @@ tests/
   test_serve_refuses_foreign_origin.nim
                                      # foreign Origin refused; own
                                      # origins, no Origin, and
-                                     # allowedOrigins accepted
+                                     # allowedOrigins accepted; the
+                                     # same checks on onConnection
   test_serve_launch_token.nim         # upgrade without or with a wrong
                                      # launch token refused, with it
                                      # accepted; the CLI's token file,
@@ -306,6 +309,25 @@ its own origins.
 `launchToken` is the token this server requires on every WebSocket
 upgrade; `pageUrl` is the page's URL with it in the fragment. Hand either
 only to the client the server is for, and do not log them.
+
+`onConnection` serves the WebSocket in-process instead of starting a
+child: a `proc (client: AsyncSocket): Future[void]` called with the
+upgraded socket once the `101` reply has been sent, after the same
+`authCheck`, `Origin` and launch-token checks as `launchApp`. The
+handler owns the socket from then on, reading and writing frames with
+`wsframe` and closing it when done; a `CatchableError` it raises closes
+the socket and leaves the server running. When it is set, `launchApp` is
+not used.
+
+A program that embeds the server and hands the token to the program that
+started it uses `token_file` (exported by `isonim_tui_serve`), the module
+behind the CLI's `--token-file`, so the rules above hold for it too:
+`publishLaunchToken(path, server.launchToken())` after `listen` and
+before the program reports that it is listening; `removeLaunchTokenFile()`
+on an exit the program handles itself; `defaultLaunchTokenFile(name)` for
+`$XDG_RUNTIME_DIR/<name>-<pid>.token`. `publishLaunchToken` and
+`defaultLaunchTokenFile` raise `TokenFileError`, whose message never
+carries the token.
 
 ### Connecting
 
