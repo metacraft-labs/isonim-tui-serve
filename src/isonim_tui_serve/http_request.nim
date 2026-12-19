@@ -13,15 +13,22 @@
 ##     any of the chunk's data is read;
 ##   * a chunk size that is not hexadecimal is `400`, and so is a request
 ##     with both `Content-Length` and `Transfer-Encoding`; a transfer coding
-##     other than `chunked` is `501`.
+##     other than `chunked` is `501`;
+##   * one way to read the body's length, or `400`: a header line must be
+##     `<name>:<value>` with a name of token characters only (no space
+##     before the colon, no line folded onto the one before it, RFC 9112
+##     §5.1 and §5.2), and `Content-Length` must be one header line with
+##     one value. A second `Content-Length`, a list such as `5, 10`, or
+##     `Content-Length :` would each let two readers of the same bytes
+##     disagree on where the body ends.
 ##
 ## Every refusal closes the connection, so the rest of a refused body is
 ## never read into a request: the answer is sent, the sending side shut
-## down, and at most `MaxRequestBody` more bytes (for at most
-## `RefusalDrainMs`) are discarded so that closing does not reset the
-## connection before the client has read the answer. Chunk extensions are ignored and trailer fields skipped
-## (RFC 9112 §7.1). An exception raised while one connection is served
-## closes that connection only.
+## down, and at most `MaxRequestBody` more bytes are discarded, each read
+## waiting at most `RefusalDrainMs`, so that closing does not reset the
+## connection before the client has read the answer. Chunk extensions are
+## ignored and trailer fields skipped (RFC 9112 §7.1). An exception raised
+## while one connection is served closes that connection only.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, httpcore, nativesockets,
             posix, strutils, uri]
@@ -41,8 +48,9 @@ const
     ## The most header lines (or trailer lines) one request may carry.
 
   RefusalDrainMs* = 500
-    ## How long a refused connection's remaining input is discarded before
-    ## it is closed.
+    ## How long each read of a refused connection's remaining input waits
+    ## before the connection is closed; at most `MaxRequestBody` bytes are
+    ## read in all.
 
 type
   RequestCallback* = proc (request: Request): Future[void] {.closure, gcsafe.}
@@ -51,7 +59,8 @@ proc refuse(client: AsyncSocket; code: HttpCode;
             reason: string) {.async.} =
   ## Answer `code` and close the connection. Before the close, the sending
   ## side is shut down and at most `MaxRequestBody` bytes of whatever the
-  ## client is still sending are discarded, for at most `RefusalDrainMs`:
+  ## client is still sending are discarded, each read waiting at most
+  ## `RefusalDrainMs`:
   ## closing with unread input would reset the connection and could
   ## destroy the answer before the client reads it.
   try:
@@ -91,6 +100,16 @@ proc readLine(client: AsyncSocket; line: FutureVar[string];
   line.mget().setLen(0)
   line.clean()
   await client.recvLineInto(line, maxLength = maxLength)
+
+const FieldNameChars = Letters + Digits +
+  {'!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~'}
+  ## RFC 9110 §5.6.2 `tchar`: the characters of a field name.
+
+proc isFieldLine(line: string): bool =
+  ## `<name>:<value>` with a non-empty name of `tchar`s, so no whitespace
+  ## before the colon and no folded continuation line.
+  let colon = line.find(':')
+  colon > 0 and line[0 ..< colon].allCharsInSet(FieldNameChars)
 
 type
   ChunkSize = object
@@ -234,8 +253,14 @@ proc processRequest(client: AsyncSocket; address: string;
     if count > MaxHeaderCount:
       await refuse(client, Http431, "too many header fields")
       return false
+    if not isFieldLine(line.mget):
+      await refuse(client, Http400, "invalid header line")
+      return false
     let (key, value) = parseHeader(line.mget)
-    request.headers[key] = value
+    # Every value is kept (`add`, not `[]=`), so a field sent twice is
+    # seen twice below rather than the last one silently winning.
+    for v in value:
+      request.headers.add(key, v)
 
   # Body.
   let hasLength = request.headers.hasKey("Content-Length")
@@ -246,10 +271,12 @@ proc processRequest(client: AsyncSocket; address: string;
     return false
   if hasCoding:
     let codings = seq[string](request.headers["Transfer-Encoding"])
-    if codings.len != 1 or cmpIgnoreCase(codings[0].strip(), "chunked") != 0:
+    if codings.len != 1 or
+       cmpIgnoreCase(codings[0].strip(), "chunked") != 0:
       await refuse(client, Http501, "only the chunked coding is supported")
       return false
-    if request.headers.getOrDefault("Expect").toLowerAscii() == "100-continue":
+    if request.headers.getOrDefault("Expect").toLowerAscii() ==
+       "100-continue":
       await client.send("HTTP/1.1 100 Continue\c\L\c\L")
     let (ok, body) = await readChunkedBody(client, line)
     if not ok:
@@ -257,7 +284,11 @@ proc processRequest(client: AsyncSocket; address: string;
     request.body = body
   elif hasLength:
     var length = 0
-    let text = request.headers["Content-Length"]
+    let values = seq[string](request.headers["Content-Length"])
+    if values.len != 1:
+      await refuse(client, Http400, "invalid Content-Length")
+      return false
+    let text = values[0]
     if text.len == 0 or text.len > 19 or not text.allCharsInSet(Digits):
       await refuse(client, Http400, "invalid Content-Length")
       return false

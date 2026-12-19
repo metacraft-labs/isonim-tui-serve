@@ -37,8 +37,13 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   with `Transfer-Encoding`, is `400`; a transfer coding other than
   `chunked` is `501`; request and header lines are at most
   `MaxRequestLine` (8 KiB, else `413`) and `MaxHeaderCount` (100, else
-  `431`). A refusal closes its connection only, and an error while one
-  connection is served ends that connection, never the server.
+  `431`). A body's length is read one way only: a header line must be
+  `<name>:<value>` with no whitespace before the colon and no folding,
+  and `Content-Length` must be one line with one value, so a repeated
+  `Content-Length`, a list such as `5, 10` or `Content-Length :` is `400`;
+  a repeated `Transfer-Encoding` is read as the list it adds up to. A
+  refusal closes its connection only, and an error while one connection
+  is served ends that connection, never the server.
 - Self-contained packet codec (`src/isonim_tui_serve/packet.nim`) —
   the same `D`/`M`/`P` 1-byte-type + 4-byte-BE-length wire shape
   that `isonim-tui/drivers/web_driver.nim` speaks.
@@ -191,7 +196,8 @@ tests/
                                      # pipe and terminal output
   test_serve_bounded_request_body.nim # chunked and Content-Length
                                      # bodies past the cap refused
-                                     # (413), within it served
+                                     # (413), within it served; an
+                                     # ambiguous length refused (400)
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
                                      # length bounds, opcode and
