@@ -19,6 +19,19 @@
 ##   7. Through the command line: chunk sizes of 2^48 - 1, 2^63 - 1 and a
 ##      20-digit size are each answered `413`, and the same server process
 ##      still serves the page afterwards.
+##   8. A body's length is read one way only. A second `Content-Length`
+##      line (equal or not), a `Content-Length` list such as `5, 10`, a
+##      header name followed by whitespace before its colon, a folded
+##      header line and a line with no colon are each answered `400`, and
+##      the connection is closed.
+##   9. The other refusals of the request head: `Content-Length` together
+##      with `Transfer-Encoding` is `400`; a transfer coding other than
+##      `chunked`, alone, listed or on a second line, is `501`; more than
+##      `MaxHeaderCount` header lines is `431`; a header line longer than
+##      `MaxRequestLine` is `413`.
+##  10. `Expect: 100-continue` is answered `100 Continue` before the body
+##      is read, for a `Content-Length` body and for a chunked one, and the
+##      request is then served.
 ##
 ## Real stack, no mocks: the production server in-process and the CLI
 ## built from `src/`, real sockets.
@@ -117,6 +130,42 @@ proc talk(port: Port; request: string; wantReplies = 1): Reply =
 proc refused(port: Port; request: string): Reply =
   ## A request the server refuses: read until it closes the connection.
   waitFor converse(port, request, wantReplies = high(int))
+
+proc postWith(headerLines: string; body = ""): string =
+  ## A POST to `/` with `headerLines` (each ending in CRLF) and `body`.
+  "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n" & headerLines & "\r\n" & body
+
+proc expectContinue(port: Port; head, body: string):
+    Future[tuple[interim, final: string]] {.async.} =
+  ## Send `head`, wait for an interim reply before sending `body`, then
+  ## read the final reply. A server that never sends `100 Continue` leaves
+  ## `interim` empty after `ReplyTimeoutMs`.
+  let sock = newAsyncSocket()
+  await sock.connect("127.0.0.1", port)
+  await sock.send(head)
+  let fd = AsyncFD(getFd(sock))
+  var text = ""
+  while "\r\n\r\n" notin text:
+    let chunk = recvSome(fd)
+    if not await withTimeout(chunk, ReplyTimeoutMs):
+      chunk.callback = proc () = discard
+      break
+    let data = chunk.read()
+    if data.len == 0: break
+    text.add(data)
+  result.interim = text
+  await sock.send(body)
+  text = ""
+  while "served" notin text:
+    let chunk = recvSome(fd)
+    if not await withTimeout(chunk, ReplyTimeoutMs):
+      chunk.callback = proc () = discard
+      break
+    let data = chunk.read()
+    if data.len == 0: break
+    text.add(data)
+  result.final = text
+  sock.close()
 
 proc chunkedPost(chunks: string): string =
   "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
@@ -322,3 +371,124 @@ suite "isonim-tui-serve: request bodies within a cap (SEC-587)":
         discard p.waitForExit(ReplyTimeoutMs)
         p.close()
         removeDir(dir)
+
+suite "isonim-tui-serve: one reading of the request head":
+
+  test "test_serve_ambiguous_content_length_is_refused":
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer()
+      try:
+        let port = server.boundPort()
+        for (name, request) in [
+            ("repeated, different", postWith(
+              "Content-Length: 5\r\nContent-Length: 10\r\n",
+              "hellohello")),
+            ("repeated, equal", postWith(
+              "Content-Length: 5\r\nContent-Length: 5\r\n", "hello")),
+            ("a list", postWith("Content-Length: 5, 10\r\n",
+                                "hellohello")),
+            ("a list of equal values", postWith("Content-Length: 5, 5\r\n",
+                                                "hello")),
+            ("a space before the colon", postWith(
+              "Content-Length : 5\r\n", "hello")),
+            ("a tab before the colon", postWith(
+              "Content-Length\t: 5\r\n", "hello")),
+            ("a folded line", postWith(
+              "Content-Length: 5\r\n 10\r\n", "hello")),
+            ("no colon", postWith("Content-Length 5\r\n", "hello"))]:
+          checkpoint(name)
+          let r = refused(port, request)
+          check r.text.startsWith("HTTP/1.1 400")
+          check r.text.count("HTTP/1.1 ") == 1
+          check r.closed
+        check servesPage(port)
+      finally:
+        server.close()
+        pumpDispatcher(200)
+
+  test "test_serve_length_and_coding_together_are_refused":
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer()
+      try:
+        let port = server.boundPort()
+        let r = refused(port, postWith(
+          "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+          "5\r\nhello\r\n0\r\n\r\n"))
+        check r.text.startsWith("HTTP/1.1 400")
+        check r.closed
+      finally:
+        server.close()
+        pumpDispatcher(200)
+
+  test "test_serve_unsupported_transfer_coding_is_refused":
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer()
+      try:
+        let port = server.boundPort()
+        for (name, lines) in [
+            ("gzip", "Transfer-Encoding: gzip\r\n"),
+            ("gzip, chunked", "Transfer-Encoding: gzip, chunked\r\n"),
+            ("on two lines",
+             "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n")]:
+          checkpoint(name)
+          let r = refused(port, postWith(lines, "0\r\n\r\n"))
+          check r.text.startsWith("HTTP/1.1 501")
+          check r.closed
+      finally:
+        server.close()
+        pumpDispatcher(200)
+
+  test "test_serve_too_many_or_too_long_header_lines_are_refused":
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer()
+      try:
+        let port = server.boundPort()
+        var many = ""
+        for i in 0 .. MaxHeaderCount:
+          many.add("X-Field-" & $i & ": v\r\n")
+        let r1 = refused(port, postWith(many))
+        check r1.text.startsWith("HTTP/1.1 431")
+        check r1.closed
+        var atCap = ""
+        for i in 1 ..< MaxHeaderCount:
+          atCap.add("X-Field-" & $i & ": v\r\n")
+        check talk(port, postWith(atCap)).text.startsWith("HTTP/1.1 200")
+        let long = "X-Long: " & 'a'.repeat(MaxRequestLine) & "\r\n"
+        let r2 = refused(port, postWith(long))
+        check r2.text.startsWith("HTTP/1.1 413")
+        check r2.closed
+        check servesPage(port)
+      finally:
+        server.close()
+        pumpDispatcher(200)
+
+  test "test_serve_expect_continue_is_answered_before_the_body":
+    when defined(windows):
+      skip()
+    else:
+      let server = startServer()
+      try:
+        let port = server.boundPort()
+        for (name, lines, body) in [
+            ("Content-Length", "Content-Length: 5\r\n", "hello"),
+            ("chunked", "Transfer-Encoding: chunked\r\n",
+             "5\r\nhello\r\n0\r\n\r\n")]:
+          checkpoint(name)
+          let head = "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\n" & lines &
+                     "Expect: 100-continue\r\n\r\n"
+          let r = waitFor expectContinue(port, head, body)
+          check r.interim.startsWith("HTTP/1.1 100 Continue\r\n")
+          check r.final.startsWith("HTTP/1.1 200")
+          check "served" in r.final
+      finally:
+        server.close()
+        pumpDispatcher(200)
+
