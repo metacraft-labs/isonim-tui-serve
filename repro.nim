@@ -114,6 +114,13 @@
 ##     gating plain and upgrade requests, and the CLI (compiled from ``src``
 ##     at run time). ``when defined(windows): skip()`` per socket test, like
 ##     the bridge suites, and in the same capacity-1 pool.
+##   * ``test_serve_refuses_foreign_origin`` — the WebSocket ``Origin``
+##     check: a raw upgrade against ``Port(0)`` whose ``Origin`` is not one
+##     of the bridge's own (or listed in ``allowedOrigins``) is a 403
+##     before the protocol switch, a same-origin upgrade and an upgrade
+##     with no ``Origin`` are accepted, and ``authCheck`` still runs.
+##     Binds a real socket and starts ``cat`` on an accepted upgrade, so it
+##     shares the bridge pool. ``when defined(windows): skip()`` per test.
 ##   * ``test_nimcache_is_worktree_local`` — the worktree-local nimcache
 ##     contract of the repo-root ``config.nims``. It probes the real
 ##     compiler with ``nim dump`` (config evaluation only: no compile, no
@@ -239,6 +246,12 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   ServeTestSpec(source: "tests/test_serve_binds_loopback_by_default.nim",
     binary: "build/test-bin/test_serve_binds_loopback_by_default",
     pool: bridgePool, runtimeInputs: @["src"]),
+  # A WebSocket upgrade from a foreign Origin is refused before the
+  # protocol switch. Binds a real socket and starts ``cat`` when the
+  # upgrade is accepted, so it shares the bridge pool.
+  ServeTestSpec(source: "tests/test_serve_refuses_foreign_origin.nim",
+    binary: "build/test-bin/test_serve_refuses_foreign_origin",
+    pool: bridgePool),
   # The worktree-local nimcache contract (``config.nims``): probes the real
   # compiler with ``nim dump`` (config evaluation only, no compile, no
   # socket), and checks that this binary was itself compiled with a
