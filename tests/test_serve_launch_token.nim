@@ -30,8 +30,14 @@
 ##      `--no-print-url` suppresses it.
 ##   8. The token file is removed on SIGHUP, SIGQUIT and SIGINT as well. A
 ##      token file left by a server that was killed outright is replaced
-##      by the next launch; one held by a running server is not, and
-##      neither is a symlink to one.
+##      by the next launch with a new file (another inode), never written
+##      into; one held by a running server is not, and neither is a
+##      symlink to one. The file is mode 0600 even under umask 0, and a
+##      refused launch leaves no temporary file beside the path.
+##  10. The library installs no signal handler unless asked:
+##      `publishLaunchToken` without `onSignals` leaves SIGTERM, SIGINT,
+##      SIGHUP and SIGQUIT as they were; `removeLaunchTokenFile` removes
+##      the file.
 ##   9. The reference page loads each third-party script and stylesheet
 ##      from an exact version with a `sha384` integrity hash and
 ##      `crossorigin="anonymous"`, and exposes the offered subprotocols
@@ -243,6 +249,24 @@ proc runCliToExit(args: openArray[string];
     code = 0
   result = (p.outputStream.readAll(), code)
   p.close()
+
+proc cSigaction(sig: cint; act, old: ptr Sigaction): cint {.
+    importc: "sigaction", header: "<signal.h>".}
+
+proc querySigaction(sig: cint; old: ptr Sigaction): cint =
+  ## `sigaction(sig, NULL, old)`: read the disposition without changing it.
+  cSigaction(sig, nil, old)
+
+proc inodeOf(path: string): Ino =
+  var st: Stat
+  doAssert stat(path.cstring, st) == 0
+  st.st_ino
+
+proc noTemporaryFiles(dir: string): bool =
+  ## Whether `dir` holds no `*.tmp` file a token file write left behind.
+  for f in walkDir(dir):
+    if f.path.endsWith(".tmp"): return false
+  true
 
 proc fileMode(path: string): int =
   var st: Stat
@@ -545,6 +569,7 @@ suite "isonim-tui-serve: the launch token (SEC-919)":
       check r1.exitCode != 0
       check "listening on" notin r1.output
       check readFile(existing) == "keep\n"
+      check noTemporaryFiles(dir)
       let target = dir / "target"
       let link = dir / "link"
       createSymlink(target, link)
@@ -552,6 +577,50 @@ suite "isonim-tui-serve: the launch token (SEC-919)":
                              "--token-file", link])
       check r2.exitCode != 0
       check not fileExists(target)
+      check noTemporaryFiles(dir)
+      removeDir(dir)
+
+  test "test_serve_cli_token_file_is_0600_under_any_umask":
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("umask")
+      let path = dir / "launch.token"
+      let old = umask(Mode(0))
+      let p = startProcess(cliBinary(),
+        args = ["--port", "0", "--app", "cat", "--token-file", path],
+        options = {poStdErrToStdOut})
+      discard umask(old)
+      discard p.outputStream.readLine()
+      check fileMode(path) == 0o600
+      check readFile(path).len == 2 * LaunchTokenBytes + 1
+      discard stopAndCollect(p)
+      check not fileExists(path)
+      check noTemporaryFiles(dir)
+      removeDir(dir)
+
+  test "test_token_file_installs_no_signal_handler_unless_asked":
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("nosignals")
+      let path = dir / "embedded.token"
+      var before: array[4, Sigaction]
+      let sigs = [SIGTERM, SIGINT, SIGHUP, SIGQUIT]
+      for i, sig in sigs:
+        check querySigaction(sig, addr before[i]) == 0
+      publishLaunchToken(path, 'b'.repeat(2 * LaunchTokenBytes))
+      check fileMode(path) == 0o600
+      check readFile(path) == 'b'.repeat(2 * LaunchTokenBytes) & "\n"
+      for i, sig in sigs:
+        checkpoint("signal " & $sig)
+        var now: Sigaction
+        check querySigaction(sig, addr now) == 0
+        check cast[pointer](now.sa_handler) ==
+          cast[pointer](before[i].sa_handler)
+      removeLaunchTokenFile()
+      check not fileExists(path)
+      check noTemporaryFiles(dir)
       removeDir(dir)
 
   test "test_serve_cli_token_file_default_path":
@@ -645,6 +714,7 @@ suite "isonim-tui-serve: the launch token (SEC-919)":
       first.close()
       check readFile(path).strip() == stale
       discard posix.chmod(path.cstring, Mode(0o644))
+      let staleInode = inodeOf(path)
       let second = startProcess(cliBinary(),
         args = ["--port", "0", "--app", "cat", "--token-file", path],
         options = {poStdErrToStdOut})
@@ -654,6 +724,7 @@ suite "isonim-tui-serve: the launch token (SEC-919)":
       check fresh.len == 2 * LaunchTokenBytes
       check fresh != stale
       check fileMode(path) == 0o600
+      check inodeOf(path) != staleInode
       let port = portOf(line)
       check upgrade(port, withToken(fresh)).startsWith("HTTP/1.1 101")
       check upgrade(port, withToken(stale)).startsWith("HTTP/1.1 401")
