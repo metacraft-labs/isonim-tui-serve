@@ -121,6 +121,15 @@
 ##     with no ``Origin`` are accepted, and ``authCheck`` still runs.
 ##     Binds a real socket and starts ``cat`` on an accepted upgrade, so it
 ##     shares the bridge pool. ``when defined(windows): skip()`` per test.
+##   * ``test_serve_launch_token`` — the launch token on the upgrade: an
+##     upgrade without this server's token, or with a wrong one, is a 401
+##     before the protocol switch, one with it is accepted, and the token
+##     composes with ``authCheck`` and the ``Origin`` check; then the CLI's
+##     hand-off (``--token-file``, nothing on a pipe, the page URL on a
+##     pseudo-terminal only). Binds real sockets, starts ``cat``, and
+##     compiles and runs the CLI from ``src`` at run time, so it shares the
+##     bridge pool and declares ``src``. ``when defined(windows): skip()``
+##     per socket test.
 ##   * ``test_nimcache_is_worktree_local`` — the worktree-local nimcache
 ##     contract of the repo-root ``config.nims``. It probes the real
 ##     compiler with ``nim dump`` (config evaluation only: no compile, no
@@ -252,6 +261,13 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   ServeTestSpec(source: "tests/test_serve_refuses_foreign_origin.nim",
     binary: "build/test-bin/test_serve_refuses_foreign_origin",
     pool: bridgePool),
+  # The launch token on the WebSocket upgrade, and the CLI's hand-off of it.
+  # Binds real sockets, starts ``cat`` on an accepted upgrade, and compiles
+  # and runs the CLI from ``src`` (``nim`` at run time), so it shares the
+  # bridge pool and declares ``src`` as a run-time input.
+  ServeTestSpec(source: "tests/test_serve_launch_token.nim",
+    binary: "build/test-bin/test_serve_launch_token",
+    pool: bridgePool, runtimeInputs: @["src"]),
   # The worktree-local nimcache contract (``config.nims``): probes the real
   # compiler with ``nim dump`` (config evaluation only, no compile, no
   # socket), and checks that this binary was itself compiled with a
