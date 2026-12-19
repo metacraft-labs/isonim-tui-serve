@@ -6,7 +6,9 @@
 ##
 ## Wire summary:
 ##
-##   * Browser establishes a WebSocket connection to `ws://host:port/`.
+##   * Browser establishes a WebSocket connection to `ws://host:port/`,
+##     offering the subprotocols `isonim-tui-serve` and
+##     `isonim-tui-serve.token.<launch token>` (see `launchToken`).
 ##   * Each WebSocket *binary* message is one framed packet (`D`/`M`/`P`).
 ##   * `D` packets travel server → browser; the JS side decodes them
 ##     and feeds the payload bytes into `term.write(...)` on xterm.js.
@@ -24,7 +26,7 @@
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, base64,
             httpcore, importutils, nativesockets, net, os, oserrors, osproc,
-            posix, strutils]
+            posix, strutils, sysrand]
 import std/sha1 as sha1Mod
 
 import ./isonim_tui_serve/packet
@@ -43,6 +45,19 @@ const
     ## unset: loopback only. Listening on any other interface is an explicit
     ## choice, and `listen` accepts it only together with a
     ## `ServeConfig.authCheck`.
+
+  BridgeSubprotocol* = "isonim-tui-serve"
+    ## The WebSocket subprotocol a client offers, and the one the `101`
+    ## reply selects when it was offered. It carries no secret.
+
+  LaunchTokenSubprotocolPrefix* = "isonim-tui-serve.token."
+    ## A client presents the launch token as one more offered subprotocol:
+    ## this prefix followed by the token. A browser's `WebSocket` cannot set
+    ## any other request header, and every other client can send this one.
+
+  LaunchTokenBytes* = 32
+    ## The launch token's length in random bytes (256 bits); its text is
+    ## twice as many lowercase hexadecimal digits.
 
   ChildReapTimeoutMs* = 3000
     ## How long `bridgeOnce` waits for a terminated child before killing it.
@@ -133,10 +148,37 @@ type
     cfg: ServeConfig
     httpServer: AsyncHttpServer
     listening: bool
+    token: string
 
 # ---------------------------------------------------------------------------
 # Handshake
 # ---------------------------------------------------------------------------
+
+proc mintLaunchToken(): string =
+  ## `LaunchTokenBytes` bytes from the operating system's CSPRNG, as
+  ## lowercase hex. Raises `OSError` when the system has none to give.
+  var raw: array[LaunchTokenBytes, byte]
+  if not urandom(raw):
+    raiseOSError(osLastError(), "isonim-tui-serve: no random bytes for the " &
+                 "launch token")
+  result = newStringOfCap(2 * LaunchTokenBytes)
+  for b in raw:
+    result.add(toHex(int(b), 2).toLowerAscii())
+
+proc launchTokenMatches*(presented, expected: string): bool =
+  ## Whether `presented` is `expected`, compared in time that depends only
+  ## on the lengths, never on where the first differing byte is. An empty
+  ## `expected` matches nothing.
+  var diff = presented.len xor expected.len
+  for i in 0 ..< expected.len:
+    let p = if i < presented.len: ord(presented[i]) else: 0
+    diff = diff or (p xor ord(expected[i]))
+  diff == 0 and expected.len > 0
+
+proc launchTokenProtocolHeader*(token: string): string =
+  ## The `Sec-WebSocket-Protocol` value a non-browser client sends to
+  ## present `token`: `BridgeSubprotocol`, then the token entry.
+  BridgeSubprotocol & ", " & LaunchTokenSubprotocolPrefix & token
 
 proc computeAcceptKey*(clientKey: string): string =
   ## RFC 6455 §1.3: SHA-1(clientKey ++ guid), base64-encoded.
@@ -388,18 +430,25 @@ proc serveStatic(req: Request; cfg: ServeConfig) {.async.} =
   var headers = newHttpHeaders([("Content-Type", mime)])
   await req.respond(Http200, body, headers)
 
-proc handleWebSocketUpgrade(req: Request; cfg: ServeConfig) {.async.} =
+proc handleWebSocketUpgrade(req: Request; cfg: ServeConfig;
+                            selectProtocol: bool) {.async.} =
   ## Complete the RFC 6455 handshake, then bridge to a freshly-spawned
-  ## child app process.
+  ## child app process. `selectProtocol`: the client offered
+  ## `BridgeSubprotocol`, so the reply selects it (a browser that offered
+  ## subprotocols fails a reply that selects none). The token entry is
+  ## never selected, so the reply does not carry it.
   let key = readHeader(req.headers, "Sec-WebSocket-Key")
   if key.len == 0:
     await req.respond(Http400, "missing Sec-WebSocket-Key")
     return
   let accept = computeAcceptKey(key.strip())
-  let resp = "HTTP/1.1 101 Switching Protocols\r\n" &
+  var resp = "HTTP/1.1 101 Switching Protocols\r\n" &
              "Upgrade: websocket\r\n" &
              "Connection: Upgrade\r\n" &
-             "Sec-WebSocket-Accept: " & accept & "\r\n\r\n"
+             "Sec-WebSocket-Accept: " & accept & "\r\n"
+  if selectProtocol:
+    resp.add("Sec-WebSocket-Protocol: " & BridgeSubprotocol & "\r\n")
+  resp.add("\r\n")
   await req.client.send(resp)
   # The connection has now left the HTTP layer; we own the socket.
   if cfg.launchApp == nil:
@@ -551,7 +600,8 @@ proc upgradeOriginAllowed(req: Request; cfg: ServeConfig; boundAddr: string;
   ##
   ## No header: a non-browser client (a test, a command-line tool, another
   ## process). Those clients are not the browser attack this check exists
-  ## for, and refusing them would break every one of them. A header that is
+  ## for, and refusing them would break every one of them; they still have
+  ## to present the launch token (`launchToken`). A header that is
   ## present has to be exactly one allowed origin; an empty one, `null`, a
   ## list of several (`a, b`) or a foreign page is not. A browser sends one
   ## serialized origin, never a list, and checking only one member of a
@@ -572,6 +622,37 @@ proc upgradeOriginAllowed(req: Request; cfg: ServeConfig; boundAddr: string;
        presented.port == allowed.port:
       return true
   false
+
+# ---------------------------------------------------------------------------
+# Launch token
+# ---------------------------------------------------------------------------
+
+type
+  OfferedProtocols = object
+    bridge: bool
+      ## `BridgeSubprotocol` was offered.
+    tokenEntries: int
+      ## How many offered subprotocols carry `LaunchTokenSubprotocolPrefix`.
+    token: string
+      ## The last such entry's token.
+
+proc offeredProtocols(req: Request): OfferedProtocols =
+  ## The subprotocols the upgrade offers. The HTTP layer splits a header's
+  ## value at commas and keeps the last of several header lines.
+  if not req.headers.hasKey("Sec-WebSocket-Protocol"):
+    return
+  for value in seq[string](req.headers["Sec-WebSocket-Protocol"]):
+    for item in value.split(','):
+      let entry = item.strip()
+      if entry == BridgeSubprotocol:
+        result.bridge = true
+      elif entry.startsWith(LaunchTokenSubprotocolPrefix):
+        inc result.tokenEntries
+        result.token = entry[LaunchTokenSubprotocolPrefix.len .. ^1]
+
+proc upgradeTokenAccepted(offered: OfferedProtocols; token: string): bool =
+  ## Exactly one token entry, and it is this launch's token.
+  offered.tokenEntries == 1 and launchTokenMatches(offered.token, token)
 
 # ---------------------------------------------------------------------------
 # Public API
@@ -616,7 +697,20 @@ proc requireBindAllowed*(cfg: ServeConfig) =
       "check (ServeConfig.authCheck)")
 
 proc newServer*(cfg: ServeConfig): Server =
-  Server(cfg: cfg, httpServer: newAsyncHttpServer(), listening: false)
+  ## Mints this server's launch token (`launchToken`). Raises `OSError` when
+  ## the operating system has no random bytes to give.
+  Server(cfg: cfg, httpServer: newAsyncHttpServer(), listening: false,
+         token: mintLaunchToken())
+
+proc launchToken*(s: Server): string =
+  ## The token every WebSocket upgrade to this server must present: minted
+  ## by `newServer` from the operating system's CSPRNG, `LaunchTokenBytes`
+  ## random bytes as lowercase hex, fixed for the server's life. A client
+  ## offers it as the subprotocol `LaunchTokenSubprotocolPrefix & token`
+  ## (`launchTokenProtocolHeader`); an upgrade without it, or with any other
+  ## value, is answered `401` before the protocol switch. Hand it only to
+  ## the client this server is for, and do not log it.
+  s.token
 
 proc listen*(s: Server) =
   ## Bind and listen, WITHOUT accepting anything yet.
@@ -659,6 +753,19 @@ proc boundAddress*(s: Server): string =
   privateAccess(AsyncHttpServer)
   result = getLocalAddr(s.httpServer.socket)[0]
 
+proc pageUrl*(s: Server): string =
+  ## The page's URL with this launch's token in its fragment:
+  ## `http://<host>:<port>/#token=<launchToken>`. A browser never sends the
+  ## fragment to the server; the reference page reads the token from it,
+  ## removes it from the address bar and its history entry, and presents
+  ## it on the upgrade. Meaningful after `listen`. A wildcard bind names
+  ## the loopback host of its family. The URL carries the token: hand it
+  ## only to the client this server is for.
+  var host = originHost(s.boundAddress())
+  if host.len == 0:
+    host = if ':' in s.boundAddress(): "[::1]" else: "127.0.0.1"
+  "http://" & host & ":" & $int(s.boundPort()) & "/#token=" & s.token
+
 proc handler(req: Request; server: Server) {.async.} =
   # The authentication check comes first, ahead of the upgrade branch: a
   # rejected WebSocket upgrade gets a plain HTTP 403 and never reaches the
@@ -681,7 +788,17 @@ proc handler(req: Request; server: Server) {.async.} =
                                 server.boundPort()):
       await req.respond(Http403, "forbidden")
       return
-    await handleWebSocketUpgrade(req, cfg)
+    # THE LAUNCH TOKEN, BEFORE THE PROTOCOL SWITCH: exactly one offered
+    # `isonim-tui-serve.token.<token>` subprotocol, equal to this server's
+    # `launchToken` (compared in constant time). Anything else is a 401
+    # here: no `101`, and `launchApp` is not called. It runs after
+    # `authCheck` and the `Origin` check, which it does not replace.
+    let offered = offeredProtocols(req)
+    if not upgradeTokenAccepted(offered, server.token):
+      await req.respond(Http401, "unauthorized", newHttpHeaders(
+        [("WWW-Authenticate", "isonim-tui-serve-launch-token")]))
+      return
+    await handleWebSocketUpgrade(req, cfg, offered.bridge)
   else:
     await serveStatic(req, cfg)
 
@@ -722,13 +839,68 @@ Usage: isonim_tui_serve --app <command> [options]
                      the server can configure (ServeConfig.authCheck), so
                      this command refuses any non-loopback address.
   --static <dir>     directory of static files to serve (default static)
+  --token-file [path]
+                     write this launch's token to <path>, created new with
+                     mode 0600 (an existing path or a symlink is refused)
+                     and removed on SIGINT or SIGTERM. Without a path:
+                     $XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token. Every
+                     WebSocket client must present the token.
+  --no-print-url     do not print the page URL (it carries the token) even
+                     when standard output is a terminal
   --help             show this help
+
+When standard output is a terminal, the page URL with the launch token in
+its fragment is printed for a local human to open, unless --no-print-url is
+given. Otherwise the token is written only to the --token-file.
 """
+
+  var tokenFileC: cstring = nil
+    ## The token file this process created, for the signal handlers.
+
+  proc removeTokenFileAndExit(sig: cint) {.noconv.} =
+    # Async-signal-safe only: `unlink` and `_exit`.
+    if tokenFileC != nil:
+      discard posix.unlink(tokenFileC)
+    exitnow(128 + sig)
+
+  proc defaultTokenFile(): string =
+    let dir = getEnv("XDG_RUNTIME_DIR")
+    if dir.len == 0:
+      quit("isonim-tui-serve: --token-file without a path needs " &
+           "$XDG_RUNTIME_DIR", 1)
+    dir / ("isonim-tui-serve-" & $getCurrentProcessId() & ".token")
+
+  proc writeTokenFile(path, token: string) =
+    ## Created new, mode 0600, never overwritten: with `O_CREAT | O_EXCL`
+    ## an existing path fails, a symlink included (POSIX `open`, EEXIST),
+    ## so nothing is followed.
+    let fd = posix.open(path.cstring,
+                        O_WRONLY or O_CREAT or O_EXCL or O_CLOEXEC,
+                        Mode(0o600))
+    if fd < 0:
+      quit("isonim-tui-serve: cannot create the token file " & path & ": " &
+           osErrorMsg(osLastError()) & " (it must not exist yet)", 1)
+    let text = token & "\n"
+    var off = 0
+    while off < text.len:
+      let w = posix.write(fd, unsafeAddr text[off], text.len - off)
+      if w < 0:
+        if osLastError() == OSErrorCode(EINTR): continue
+        discard posix.close(fd)
+        discard posix.unlink(path.cstring)
+        quit("isonim-tui-serve: cannot write the token file " & path, 1)
+      off += int(w)
+    discard fchmod(fd, Mode(0o600))
+    discard posix.close(fd)
+
   proc main() =
     var port = 8765
     var address = DefaultAddress
     var staticDir = "static"
     var appCmd = ""
+    var tokenFile = ""
+    var wantTokenFile = false
+    var printUrl = true
     var i = 1
     while i <= paramCount():
       let arg = paramStr(i)
@@ -745,6 +917,13 @@ Usage: isonim_tui_serve --app <command> [options]
       of "--app":
         inc i
         appCmd = paramStr(i)
+      of "--token-file":
+        wantTokenFile = true
+        if i < paramCount() and not paramStr(i + 1).startsWith("--"):
+          inc i
+          tokenFile = paramStr(i)
+      of "--no-print-url":
+        printUrl = false
       of "--help", "-h":
         stdout.write(Usage)
         quit(0)
@@ -753,6 +932,8 @@ Usage: isonim_tui_serve --app <command> [options]
       inc i
     if appCmd.len == 0:
       quit("--app <command> is required", 1)
+    if wantTokenFile and tokenFile.len == 0:
+      tokenFile = defaultTokenFile()
     let parts = appCmd.split(' ')
     let exe = parts[0]
     let args = if parts.len > 1: parts[1 ..^ 1] else: @[]
@@ -781,10 +962,27 @@ Usage: isonim_tui_serve --app <command> [options]
       # non-loopback `--address` always ends here.
       quit("isonim-tui-serve: " & e.msg &
            "; the command line cannot configure one", 1)
+    # The token file exists before the listening line is printed, so a
+    # supervisor that waits for that line can read it at once.
+    if tokenFile.len > 0:
+      writeTokenFile(tokenFile, s.launchToken())
+      tokenFileC = cast[cstring](allocShared0(tokenFile.len + 1))
+      copyMem(tokenFileC, unsafeAddr tokenFile[0], tokenFile.len)
+      var action: Sigaction
+      action.sa_handler = removeTokenFileAndExit
+      discard sigemptyset(action.sa_mask)
+      discard sigaction(SIGTERM, action, nil)
+      discard sigaction(SIGINT, action, nil)
     let bound = s.boundAddress()
     let host = if ':' in bound: "[" & bound & "]" else: bound
+    # Token-free: this line is for supervisors and logs.
     echo "isonim-tui-serve listening on http://", host, ":",
          int(s.boundPort())
+    if tokenFile.len > 0:
+      echo "isonim-tui-serve launch token in ", tokenFile
+    # The URL with the token goes to a terminal only, for a local human.
+    if printUrl and isatty(STDOUT_FILENO) == 1:
+      echo "isonim-tui-serve open ", s.pageUrl()
     flushFile(stdout)
     waitFor s.acceptLoop()
   main()

@@ -58,7 +58,7 @@ proc recvSome(fd: AsyncFD; size: int): Future[string] {.async.} =
 proc mask(): array[4, byte] =
   for i in 0 ..< 4: result[i] = byte(rand(0 .. 255))
 
-proc clientFlow(port: int; first: string): Future[seq[string]] {.async.} =
+proc clientFlow(port: int; token, first: string): Future[seq[string]] {.async.} =
   ## Send `first` as an M packet, then one P packet; return the payloads of
   ## the first two D packets the app sends back.
   let sock = newAsyncSocket()
@@ -66,6 +66,8 @@ proc clientFlow(port: int; first: string): Future[seq[string]] {.async.} =
   await sock.send("GET / HTTP/1.1\r\nHost: 127.0.0.1:" & $port &
                   "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" &
                   "Sec-WebSocket-Key: " & encode("0123456789abcdef0123") &
+                  "\r\nSec-WebSocket-Protocol: " &
+                  launchTokenProtocolHeader(token) &
                   "\r\nSec-WebSocket-Version: 13\r\n\r\n")
   let fd = AsyncFD(getFd(sock))
   var resp = ""
@@ -209,10 +211,12 @@ suite "isonim-tui-serve: the caps| capability declaration":
       asyncCheck serverTask(server)
       for i in 0 .. 5: poll(50)
       for connection in 1 .. 3:
-        let replies = waitFor clientFlow(port, encodeCapsMeta(Declared))
+        let replies = waitFor clientFlow(port, server.launchToken(),
+                                        encodeCapsMeta(Declared))
         checkpoint("connection " & $connection & ": " & $replies)
         check replies == @["caps:webgl,11,true", "echo:paste|x"]
-      let refused = waitFor clientFlow(port, "caps|{\"renderer\":\"webgl\"}")
+      let refused = waitFor clientFlow(port, server.launchToken(),
+                                      "caps|{\"renderer\":\"webgl\"}")
       checkpoint($refused)
       check refused.len == 2 and refused[0].startsWith("caps-refused:")
       for i in 0 .. 5: poll(20)

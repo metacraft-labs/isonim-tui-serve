@@ -58,6 +58,13 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   width table, truecolor and SGR mouse (`ClientCaps`,
   `encodeCapsMeta` / `decodeCapsMeta` in `packet.nim`). A hosted app
   reads it as its answers and asks nothing.
+- **A launch token on every WebSocket.** Each server mints a token
+  when it is created (`launchToken`: 32 bytes from the operating
+  system's CSPRNG, as 64 lowercase hex digits). An upgrade must offer
+  it as the subprotocol `isonim-tui-serve.token.<token>`; one that
+  does not, or offers another value, is answered `401` before the
+  protocol switch and starts no hosted app. See
+  [Connecting](#connecting).
 - An in-memory static bundle (`ServeConfig.staticFiles`) for hosts
   that embed their frontend in their own executable, and a split
   `listen` / `boundPort` / `acceptLoop` so a caller can bind
@@ -163,6 +170,10 @@ tests/
                                      # foreign Origin refused; own
                                      # origins, no Origin, and
                                      # allowedOrigins accepted
+  test_serve_launch_token.nim         # upgrade without or with a wrong
+                                     # launch token refused, with it
+                                     # accepted; the CLI's token file,
+                                     # pipe and terminal output
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
                                      # length bounds, opcode and
@@ -192,8 +203,20 @@ nim c -d:release -o:isonim-tui-serve src/isonim_tui_serve.nim
 # 2. Start the bridge against an isonim-tui app that uses WebDriver.
 ./isonim-tui-serve --port 8765 --static static --app "./my-app"
 
-# 3. Open http://127.0.0.1:8765/ in a browser.
+# 3. Open the URL it prints, http://127.0.0.1:8765/#token=<launch token>.
 ```
+
+The page URL carries the launch token in its fragment, and the command
+prints it only when its standard output is a terminal: it is a convenience
+for a person at that terminal, and a terminal's scrollback is not private
+either, so `--no-print-url` leaves it out. Whatever stdout is, the
+`listening on` line never carries the token. `--token-file <path>` writes
+the token to `<path>` (created new with mode 0600; an existing path or a
+symlink is refused) before the `listening on` line is printed, and the file
+is removed when the server ends on SIGINT or SIGTERM. `--token-file` with no
+path writes `$XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token` and refuses to
+start when `XDG_RUNTIME_DIR` is unset. A program that starts the server
+reads the token from the file and hands it to its client.
 
 The server listens on loopback (`127.0.0.1`) by default. `--address <ip>`
 names another interface, but listening on a non-loopback address requires
@@ -244,10 +267,36 @@ prefix or suffix match, and the `Host` header adds no allowed origin.
 The check runs whether or not `authCheck` is configured;
 `authCheck` still decides every request as before. A request with no
 `Origin` header (a non-browser client, a test, a command-line tool) is
-not refused by this check. Entries are serialized origins such as
-`https://app.example` or `http://pages.example:8443`. Empty by default.
+not refused by this check; it still needs the launch token. Entries are
+serialized origins such as `https://app.example` or
+`http://pages.example:8443`. Empty by default.
 The command line does not set the list: a server it starts allows only
 its own origins.
+
+`launchToken` is the token this server requires on every WebSocket
+upgrade; `pageUrl` is the page's URL with it in the fragment. Hand either
+only to the client the server is for, and do not log them.
+
+### Connecting
+
+A client opens the WebSocket at `ws://<host>:<port>/` and offers two
+subprotocols: `isonim-tui-serve` and
+`isonim-tui-serve.token.<launch-token>`. A browser's `WebSocket` sets no
+other request header, so the token travels this way for every client; a
+non-browser client sends the header
+`Sec-WebSocket-Protocol: isonim-tui-serve, isonim-tui-serve.token.<token>`
+(`launchTokenProtocolHeader`). The server compares the token in constant
+time, requires exactly one token entry, and answers an upgrade without the
+right token `401 Unauthorized` before the protocol switch, without starting
+the hosted app. The `101` reply selects `isonim-tui-serve` when it was
+offered and never names the token. The token is checked after `authCheck`
+and the `Origin` check, and replaces neither.
+
+The reference page in `static/` takes the token from its URL's fragment
+(`#token=<hex>`, which a browser never sends to the server), removes it at
+once from the address bar and the tab's history entry, keeps it in
+`sessionStorage` so a reload still connects, and presents it on the upgrade.
+A token is valid only while the server that minted it runs.
 
 `staticFiles` is consulted before `staticDir`, so an embedded page
 cannot be shadowed by a same-named file in the working directory.
@@ -257,9 +306,9 @@ still reads `0`.
 ## Specs
 
 This document is the library's specification: the packet wire shape, the
-bridge's child-process contract, the bind, authentication and WebSocket
-origin policy and the embedding API described above are what the suites
-under `tests/` hold it to.
+bridge's child-process contract, the bind, authentication, launch-token
+and WebSocket origin policy and the embedding API described above are what
+the suites under `tests/` hold it to.
 The packet format is the one isonim-tui's packet driver
 (`isonim_tui/drivers/web_driver.nim`) speaks; `packet.nim` re-implements it
 rather than importing it. The repository's own conventions (the `just`

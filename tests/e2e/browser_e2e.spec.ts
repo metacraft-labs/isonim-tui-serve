@@ -16,6 +16,10 @@
  *   5. Declare itself first: a `caps|` packet naming a renderer that draws
  *      box and block glyphs itself (WebGL or canvas) and the Unicode 11
  *      width table, which the hosted app decodes ahead of any input.
+ *   6. Take the launch token from the URL the bridge hands out (the bridge
+ *      writes it to its `--token-file`; the page URL carries it in the
+ *      fragment), remove it from the address bar, and present it on the
+ *      upgrade. A WebSocket opened without it does not connect.
  *
  * Real-stack: real Chromium, real WebSocket, real bridge process,
  * real subprocess fixture. No mocks anywhere.
@@ -23,8 +27,9 @@
 import { test, expect, type Page } from "@playwright/test";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer } from "node:net";
-import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 const repoRoot = resolve(__dirname, "..", "..");
 const serveBin = resolve(repoRoot, "test-logs", "isonim_tui_serve");
@@ -77,6 +82,22 @@ interface Bridge {
   port: number;
   proc: ChildProcessWithoutNullStreams;
   stderr: string;
+  tokenDir: string;
+  token: string;
+}
+
+async function readToken(path: string, timeoutMs: number): Promise<string> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (existsSync(path)) {
+      const t = readFileSync(path, "utf-8").trim();
+      if (t.length > 0) return t;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`no launch token at ${path} after ${timeoutMs}ms`);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 async function startBridge(): Promise<Bridge> {
@@ -91,12 +112,23 @@ async function startBridge(): Promise<Bridge> {
     );
   }
   const port = await pickFreePort();
+  const tokenDir = mkdtempSync(join(tmpdir(), "isonim-tui-serve-e2e-"));
+  const tokenFile = join(tokenDir, "launch.token");
   const proc = spawn(
     serveBin,
-    ["--port", String(port), "--static", staticDir, "--app", fixtureBin],
+    [
+      "--port",
+      String(port),
+      "--static",
+      staticDir,
+      "--app",
+      fixtureBin,
+      "--token-file",
+      tokenFile,
+    ],
     { stdio: ["ignore", "pipe", "pipe"] },
   );
-  const bridge: Bridge = { port, proc, stderr: "" };
+  const bridge: Bridge = { port, proc, stderr: "", tokenDir, token: "" };
   proc.stderr.on("data", (d: Buffer) => {
     bridge.stderr += d.toString("utf-8");
   });
@@ -105,10 +137,12 @@ async function startBridge(): Promise<Bridge> {
     bridge.stderr += `\n[bridge exited code=${code} sig=${sig}]\n`;
   });
   await waitForHttp(port, 10_000);
+  bridge.token = await readToken(tokenFile, 10_000);
   return bridge;
 }
 
 async function stopBridge(b: Bridge): Promise<void> {
+  rmSync(b.tokenDir, { recursive: true, force: true });
   if (b.proc.exitCode === null && b.proc.signalCode === null) {
     b.proc.kill("SIGTERM");
     await new Promise<void>((r) => {
@@ -160,7 +194,7 @@ test.describe("isonim-tui-serve: browser e2e", () => {
 
   test("test_serve_browser_e2e", async ({ page }) => {
     if (!bridge) throw new Error("bridge not started");
-    const url = `http://127.0.0.1:${bridge.port}/`;
+    const url = `http://127.0.0.1:${bridge.port}/#token=${bridge.token}`;
 
     // Capture browser console — failed CDN loads or websocket errors
     // here are the most common cause of false negatives.
@@ -179,6 +213,25 @@ test.describe("isonim-tui-serve: browser e2e", () => {
       undefined,
       { timeout: 20_000 },
     );
+
+    // The page took the token and removed it from the address bar.
+    expect(page.url()).toBe(`http://127.0.0.1:${bridge.port}/`);
+
+    // A WebSocket that does not present the token is refused before the
+    // protocol switch: it closes without ever opening.
+    const opened = await page.evaluate(
+      () =>
+        new Promise<boolean>((resolveP) => {
+          const w = window as any;
+          const bare = new WebSocket(w.__ttyWsUrl, ["isonim-tui-serve"]);
+          bare.addEventListener("open", () => {
+            bare.close();
+            resolveP(true);
+          });
+          bare.addEventListener("close", () => resolveP(false));
+        }),
+    );
+    expect(opened, "a WebSocket without the launch token opened").toBe(false);
 
     // xterm.js sizes its screen from a measured character cell. In a browser
     // that found no font the cell measures 0x0, the screen collapses to
@@ -218,11 +271,8 @@ test.describe("isonim-tui-serve: browser e2e", () => {
       // by walking globals isn't possible (it's lexically scoped),
       // so we open our OWN parallel WebSocket. The bridge spawns one
       // echo subprocess per connection, so this is independent.
-      const ws2 = new origWS(
-        (location.protocol === "https:" ? "wss://" : "ws://") +
-          location.host +
-          "/",
-      );
+      // It presents the page's launch token, as the page's own does.
+      const ws2 = new origWS(w.__ttyWsUrl, w.__ttyProtocols);
       ws2.binaryType = "arraybuffer";
       w.__sniffWS = ws2;
       ws2.addEventListener("message", (e: MessageEvent) => {

@@ -211,11 +211,13 @@ proc httpGet(port: Port): string =
   waitFor exchange(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
                          "Connection: close\r\n\r\n", untilClose = true)
 
-proc wsUpgrade(port: Port): string =
+proc wsUpgrade(port: Port; token: string): string =
   waitFor exchange(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n" &
                          "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
                          "Sec-WebSocket-Key: " &
                          encode("0123456789abcdef") & "\r\n" &
+                         "Sec-WebSocket-Protocol: " &
+                         launchTokenProtocolHeader(token) & "\r\n" &
                          "Sec-WebSocket-Version: 13\r\n\r\n",
                    untilClose = false)
 
@@ -475,7 +477,7 @@ suite "isonim-tui-serve: binds loopback by default":
       # Rejected: a plain request and an upgrade both get 403.
       let denied = httpGet(port)
       check denied.startsWith("HTTP/1.1 403")
-      let deniedWs = wsUpgrade(port)
+      let deniedWs = wsUpgrade(port, server.launchToken())
       check deniedWs.startsWith("HTTP/1.1 403")
       check "101" notin deniedWs.splitLines()[0]
       check gate.checks == 2
@@ -487,7 +489,7 @@ suite "isonim-tui-serve: binds loopback by default":
       let served = httpGet(port)
       check served.startsWith("HTTP/1.1 200")
       check served.endsWith("served")
-      let upgraded = wsUpgrade(port)
+      let upgraded = wsUpgrade(port, server.launchToken())
       check upgraded.startsWith("HTTP/1.1 101")
       let deadline = epochTime() + float(ReplyTimeoutMs) / 1000.0
       while gate.launches == 0 and epochTime() < deadline:

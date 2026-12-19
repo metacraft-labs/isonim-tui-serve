@@ -82,8 +82,13 @@ proc countingLauncher(count: Count): AppLauncher =
     {.cast(gcsafe).}:
       startProcess("cat", options = {poUsePath})
 
+var serverToken = ""
+  ## The launch token of the server `startServer` started last, presented
+  ## on every upgrade here so that a refusal is the `Origin` check's.
+
 proc startServer(cfg: ServeConfig): Server =
   result = newServer(cfg)
+  serverToken = result.launchToken()
   result.listen()
   asyncCheck runAcceptLoop(result)
 
@@ -142,7 +147,7 @@ proc upgradeRequest(port: Port; origin: string; includeOrigin: bool): string =
   result = "GET / HTTP/1.1\r\nHost: 127.0.0.1:" & $int(port) & "\r\n" &
     "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
     "Sec-WebSocket-Key: " & encode("0123456789abcdef") & "\r\n" &
-    "Sec-WebSocket-Version: 13\r\n"
+    "Sec-WebSocket-Version: 13\r\n" & "Sec-WebSocket-Protocol: " & launchTokenProtocolHeader(serverToken) & "\r\n"
   if includeOrigin:
     result.add("Origin: " & origin & "\r\n")
   result.add("\r\n")
@@ -389,7 +394,7 @@ proc upgradeWithHeaders(port: Port; host: string; originLines: seq[string];
   var req = "GET / HTTP/1.1\r\nHost: " & host & "\r\n" &
     "Upgrade: websocket\r\nConnection: Upgrade\r\n" &
     "Sec-WebSocket-Key: " & encode("0123456789abcdef") & "\r\n" &
-    "Sec-WebSocket-Version: 13\r\n"
+    "Sec-WebSocket-Version: 13\r\n" & "Sec-WebSocket-Protocol: " & launchTokenProtocolHeader(serverToken) & "\r\n"
   for line in originLines:
     req.add(line & "\r\n")
   req.add("\r\n")

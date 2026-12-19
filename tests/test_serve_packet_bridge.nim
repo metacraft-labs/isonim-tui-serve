@@ -67,13 +67,16 @@ proc recvSome(fd: AsyncFD; size: int): Future[string] {.async.} =
   buf.setLen(n)
   result = buf
 
-proc handshake(s: AsyncSocket; host: string; port: int) {.async.} =
+proc handshake(s: AsyncSocket; host: string; port: int;
+               token: string) {.async.} =
   let key = encode("0123456789abcdef0123")
   let req = "GET / HTTP/1.1\r\n" &
             "Host: " & host & ":" & $port & "\r\n" &
             "Upgrade: websocket\r\n" &
             "Connection: Upgrade\r\n" &
             "Sec-WebSocket-Key: " & key & "\r\n" &
+            "Sec-WebSocket-Protocol: " & launchTokenProtocolHeader(token) &
+            "\r\n" &
             "Sec-WebSocket-Version: 13\r\n\r\n"
   await s.send(req)
   let fd = AsyncFD(getFd(s))
@@ -85,10 +88,10 @@ proc handshake(s: AsyncSocket; host: string; port: int) {.async.} =
   doAssert resp.startsWith("HTTP/1.1 101"),
     "handshake failed: " & resp
 
-proc clientFlow(port: int): Future[(bool, string)] {.async.} =
+proc clientFlow(port: int; token: string): Future[(bool, string)] {.async.} =
   let sock = newAsyncSocket()
   await sock.connect("127.0.0.1", Port(port))
-  await handshake(sock, "127.0.0.1", port)
+  await handshake(sock, "127.0.0.1", port, token)
 
   # Send a P packet with a known payload.
   let payload = "key|enter|0|"
@@ -144,7 +147,7 @@ suite "isonim-tui-serve: packet bridge integration":
       # Drive the dispatcher long enough for the listener to bind.
       for i in 0 .. 5: poll(50)
 
-      let (ok, replyFrame) = waitFor clientFlow(port)
+      let (ok, replyFrame) = waitFor clientFlow(port, server.launchToken())
       check ok
 
       # The reply frame's payload is one full framed packet from the child.

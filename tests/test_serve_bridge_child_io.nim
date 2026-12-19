@@ -112,6 +112,10 @@ proc recvSomeOrIdle(fd: AsyncFD; size: int): Future[string] {.async.} =
   pending.callback = proc () = discard
   return ""
 
+var serverToken = ""
+  ## The launch token of the server `startServer` started last; every
+  ## upgrade here presents it.
+
 proc handshake(s: AsyncSocket; port: int) {.async.} =
   let key = encode("0123456789abcdef0123")
   await s.send("GET / HTTP/1.1\r\n" &
@@ -119,6 +123,8 @@ proc handshake(s: AsyncSocket; port: int) {.async.} =
                "Upgrade: websocket\r\n" &
                "Connection: Upgrade\r\n" &
                "Sec-WebSocket-Key: " & key & "\r\n" &
+               "Sec-WebSocket-Protocol: " &
+               launchTokenProtocolHeader(serverToken) & "\r\n" &
                "Sec-WebSocket-Version: 13\r\n\r\n")
   let fd = AsyncFD(getFd(s))
   var resp = ""
@@ -212,6 +218,7 @@ proc startServer(cfg: ServeConfig): Server =
   ## `listen` first, THEN accept — so `boundPort` is already the kernel's
   ## answer and no test has to guess a port or race a bind.
   result = newServer(cfg)
+  serverToken = result.launchToken()
   result.listen()
   asyncCheck acceptTask(result)
 
@@ -522,6 +529,8 @@ proc wsUpgradeRequest(port: int; upgrade = "websocket";
            "Upgrade: " & upgrade & "\r\nConnection: Upgrade\r\n"
   if key.len > 0:
     result.add "Sec-WebSocket-Key: " & key & "\r\n"
+  result.add "Sec-WebSocket-Protocol: " &
+    launchTokenProtocolHeader(serverToken) & "\r\n"
   result.add "Sec-WebSocket-Version: 13\r\n\r\n"
 
 proc upgradeFlow(port: int;

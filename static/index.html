@@ -61,6 +61,8 @@
        *   * 'M' packets carry meta events to/from the server.
        *   * 'P' packets carry input events from the browser to the
        *     server (key, mouse, resize).
+       *   * The upgrade offers the subprotocols 'isonim-tui-serve' and
+       *     'isonim-tui-serve.token.<launch token>' (see below).
        *   * The FIRST packet is 'M caps|<json>': this client's capabilities,
        *     declared, because xterm.js behind the bridge cannot answer a
        *     program's start-up queries (src/isonim_tui_serve/packet.nim,
@@ -121,11 +123,51 @@
       window.__ttyTerm = term;
 
       const status = document.getElementById("status");
-      const ws = new WebSocket(
+
+      /*
+       * The launch token. The bridge's command line prints (or writes to its
+       * --token-file) the page URL with the token in the fragment,
+       * `#token=<hex>`; a browser never sends the fragment to the server.
+       * Taken from there, it is removed at once from the address bar and
+       * this tab's history entry, and kept in sessionStorage (this tab
+       * only) so a reload still connects. It is valid only while the bridge
+       * that minted it runs. It is presented on the WebSocket upgrade
+       * as the subprotocol `isonim-tui-serve.token.<hex>`, next to
+       * `isonim-tui-serve`, which the server selects.
+       */
+      const TOKEN_STORAGE_KEY = "isonim-tui-serve.token";
+      function takeLaunchToken() {
+        const m = /(?:^|&)token=([0-9a-f]+)(?:&|$)/.exec(
+          location.hash.slice(1),
+        );
+        if (m) {
+          try {
+            sessionStorage.setItem(TOKEN_STORAGE_KEY, m[1]);
+          } catch (e) {}
+          history.replaceState(
+            history.state,
+            "",
+            location.pathname + location.search,
+          );
+          return m[1];
+        }
+        try {
+          return sessionStorage.getItem(TOKEN_STORAGE_KEY) || "";
+        } catch (e) {
+          return "";
+        }
+      }
+      const launchToken = takeLaunchToken();
+      const wsUrl =
         (location.protocol === "https:" ? "wss://" : "ws://") +
-          location.host +
-          "/",
-      );
+        location.host +
+        "/";
+      const protocols = ["isonim-tui-serve"];
+      if (launchToken) protocols.push("isonim-tui-serve.token." + launchToken);
+      /* For the browser suite: a second connection presents the same token. */
+      window.__ttyWsUrl = wsUrl;
+      window.__ttyProtocols = protocols;
+      const ws = new WebSocket(wsUrl, protocols);
       ws.binaryType = "arraybuffer";
 
       function encodePacket(kind, payload) {
@@ -188,7 +230,9 @@
       });
 
       ws.addEventListener("close", () => {
-        status.textContent = "disconnected";
+        status.textContent = launchToken
+          ? "disconnected"
+          : "disconnected: no launch token; open the URL the bridge printed";
       });
 
       /* Send keystrokes as P packets. */
