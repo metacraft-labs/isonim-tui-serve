@@ -243,11 +243,16 @@ either, so `--no-print-url` leaves it out. Whatever stdout is, the
 the token to `<path>` (mode 0600) before the `listening on` line is
 printed, and the file is removed when the server ends on SIGINT, SIGTERM,
 SIGHUP, SIGQUIT or an error. The server holds a lock on the file while it
-runs. An existing path is refused unless it is a token file left by a
-server that no longer runs (a regular file of this user holding only a
-token, with no lock on it), which is replaced; a symlink is always
-refused. `--token-file` with no
-path writes `$XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token` and refuses to
+runs. The token is written to a new file beside the path (mode 0600 from
+its creation, set again before the first byte) and only then put at the
+path, so the path never holds a partly written file. An existing path is
+refused, and left as it is, unless it is a token file left by a server
+that no longer runs (a regular file of this user holding only a token,
+with no lock on it), which the new file replaces; a symlink is always
+refused. A program that embeds the server and publishes a token file
+with `publishLaunchToken` gets the signal handlers only by asking
+(`onSignals = true`, as this command does), since they are process-wide.
+`--token-file` with no path writes `$XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token` and refuses to
 start when `XDG_RUNTIME_DIR` is unset. A program that starts the server
 reads the token from the file and hands it to its client.
 

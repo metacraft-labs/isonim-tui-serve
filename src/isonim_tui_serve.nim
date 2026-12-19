@@ -971,7 +971,7 @@ given. Otherwise the token is written only to the --token-file.
     # supervisor that waits for that line can read it at once.
     if tokenFile.len > 0:
       try:
-        publishLaunchToken(tokenFile, s.launchToken())
+        publishLaunchToken(tokenFile, s.launchToken(), onSignals = true)
       except TokenFileError as e:
         quit("isonim-tui-serve: " & e.msg, 1)
     let bound = s.boundAddress()
