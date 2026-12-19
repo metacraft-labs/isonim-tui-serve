@@ -64,8 +64,10 @@ its `D`/`M`/`P` stdio packet stream to/from a browser tab running
   drain notices `errorHandle == outputHandle` and stands down rather
   than becoming a second reader of the packet stream — but nothing
   can un-merge the bytes once the child has written them.
-- Reference HTML/JS in `static/` that mounts xterm.js (CDN-hosted)
-  and exchanges packets with the bridge. It loads the WebGL renderer
+- Reference HTML/JS in `static/` that mounts xterm.js (CDN-hosted: an
+  exact version of each file the npm package ships, with its `sha384`
+  integrity hash, so the browser refuses other bytes) and exchanges
+  packets with the bridge. It loads the WebGL renderer
   (the canvas one where WebGL is unavailable) with `customGlyphs`, so
   xterm.js draws box-drawing and block elements itself, and the
   Unicode 11 width table.
@@ -235,9 +237,13 @@ prints it only when its standard output is a terminal: it is a convenience
 for a person at that terminal, and a terminal's scrollback is not private
 either, so `--no-print-url` leaves it out. Whatever stdout is, the
 `listening on` line never carries the token. `--token-file <path>` writes
-the token to `<path>` (created new with mode 0600; an existing path or a
-symlink is refused) before the `listening on` line is printed, and the file
-is removed when the server ends on SIGINT or SIGTERM. `--token-file` with no
+the token to `<path>` (mode 0600) before the `listening on` line is
+printed, and the file is removed when the server ends on SIGINT, SIGTERM,
+SIGHUP, SIGQUIT or an error. The server holds a lock on the file while it
+runs. An existing path is refused unless it is a token file left by a
+server that no longer runs (a regular file of this user holding only a
+token, with no lock on it), which is replaced; a symlink is always
+refused. `--token-file` with no
 path writes `$XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token` and refuses to
 start when `XDG_RUNTIME_DIR` is unset. A program that starts the server
 reads the token from the file and hands it to its client.
@@ -320,6 +326,9 @@ The reference page in `static/` takes the token from its URL's fragment
 (`#token=<hex>`, which a browser never sends to the server), removes it at
 once from the address bar and the tab's history entry, keeps it in
 `sessionStorage` so a reload still connects, and presents it on the upgrade.
+Only a page with `window.__ttyTestHooks === true` set before it loads (the
+browser suite does this) puts its subprotocols, and so the token, on
+`window`.
 A token is valid only while the server that minted it runs.
 
 `staticFiles` is consulted before `staticDir`, so an embedded page

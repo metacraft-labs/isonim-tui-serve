@@ -849,9 +849,12 @@ Usage: isonim_tui_serve --app <command> [options]
                      this command refuses any non-loopback address.
   --static <dir>     directory of static files to serve (default static)
   --token-file [path]
-                     write this launch's token to <path>, created new with
-                     mode 0600 (an existing path or a symlink is refused)
-                     and removed on SIGINT or SIGTERM. Without a path:
+                     write this launch's token to <path>, mode 0600, and
+                     remove it when the server ends (SIGINT, SIGTERM,
+                     SIGHUP, SIGQUIT or an error). An existing path is
+                     refused, unless it is a token file left by a server
+                     that no longer runs; a symlink is always refused.
+                     Without a path:
                      $XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token. Every
                      WebSocket client must present the token.
   --no-print-url     do not print the page URL (it carries the token) even
@@ -866,11 +869,28 @@ given. Otherwise the token is written only to the --token-file.
   var tokenFileC: cstring = nil
     ## The token file this process created, for the signal handlers.
 
+  var O_NOFOLLOW {.importc, header: "<fcntl.h>".}: cint
+  var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
+  var LOCK_NB {.importc, header: "<sys/file.h>".}: cint
+  proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
+
   proc removeTokenFileAndExit(sig: cint) {.noconv.} =
     # Async-signal-safe only: `unlink` and `_exit`.
     if tokenFileC != nil:
       discard posix.unlink(tokenFileC)
     exitnow(128 + sig)
+
+  proc refuseTokenFile(path, why: string) {.noreturn.} =
+    quit("isonim-tui-serve: refusing the token file " & path & ": " & why, 1)
+
+  proc looksLikeTokenFile(fd: cint): bool =
+    ## Exactly `2 * LaunchTokenBytes` lowercase hex digits and a newline.
+    var buf = newString(2 * LaunchTokenBytes + 2)
+    let n = posix.pread(fd, addr buf[0], buf.len, 0)
+    if n != 2 * LaunchTokenBytes + 1: return false
+    for i in 0 ..< 2 * LaunchTokenBytes:
+      if buf[i] notin {'0'..'9', 'a'..'f'}: return false
+    buf[2 * LaunchTokenBytes] == '\n'
 
   proc defaultTokenFile(): string =
     let dir = getEnv("XDG_RUNTIME_DIR")
@@ -879,20 +899,48 @@ given. Otherwise the token is written only to the --token-file.
            "$XDG_RUNTIME_DIR", 1)
     dir / ("isonim-tui-serve-" & $getCurrentProcessId() & ".token")
 
-  proc writeTokenFile(path, token: string) =
-    ## Created new, mode 0600, never overwritten: with `O_CREAT | O_EXCL`
-    ## an existing path fails, a symlink included (POSIX `open`, EEXIST),
-    ## so nothing is followed.
-    let fd = posix.open(path.cstring,
-                        O_WRONLY or O_CREAT or O_EXCL or O_CLOEXEC,
+  proc writeTokenFile(path, token: string): cint =
+    ## Write `token` to `path`, mode 0600, and return the descriptor, which
+    ## holds an exclusive `flock` for as long as this process runs (it is
+    ## close-on-exec, so no hosted app inherits it).
+    ##
+    ## A new file is created with `O_CREAT | O_EXCL`, which refuses any
+    ## existing path, a symlink included. An existing path is reused only
+    ## when it is a token file left by a server that no longer runs:
+    ## opened without following a symlink, a regular file of this user with
+    ## one link, holding nothing but a token, and with no lock on it (a
+    ## running server holds one; the kernel drops it when that process ends,
+    ## however it ends). Anything else is refused.
+    var fd = posix.open(path.cstring,
+                        O_RDWR or O_CREAT or O_EXCL or O_CLOEXEC,
                         Mode(0o600))
     if fd < 0:
-      quit("isonim-tui-serve: cannot create the token file " & path & ": " &
-           osErrorMsg(osLastError()) & " (it must not exist yet)", 1)
+      if osLastError() != OSErrorCode(EEXIST):
+        refuseTokenFile(path, osErrorMsg(osLastError()))
+      fd = posix.open(path.cstring, O_RDWR or O_NOFOLLOW or O_CLOEXEC or
+                      O_NONBLOCK)
+      if fd < 0:
+        refuseTokenFile(path, "it exists (" & osErrorMsg(osLastError()) & ")")
+      var st: Stat
+      if fstat(fd, st) != 0 or not S_ISREG(st.st_mode) or
+         st.st_uid != geteuid() or st.st_nlink != 1 or
+         not looksLikeTokenFile(fd):
+        discard posix.close(fd)
+        refuseTokenFile(path, "it exists and is not a stale token file")
+      if flock(fd, LOCK_EX or LOCK_NB) != 0:
+        discard posix.close(fd)
+        refuseTokenFile(path, "a running server holds it")
+      if ftruncate(fd, 0) != 0:
+        discard posix.close(fd)
+        refuseTokenFile(path, osErrorMsg(osLastError()))
+    elif flock(fd, LOCK_EX or LOCK_NB) != 0:
+      discard posix.close(fd)
+      discard posix.unlink(path.cstring)
+      refuseTokenFile(path, "cannot lock it")
     let text = token & "\n"
     var off = 0
     while off < text.len:
-      let w = posix.write(fd, unsafeAddr text[off], text.len - off)
+      let w = posix.pwrite(fd, unsafeAddr text[off], text.len - off, Off(off))
       if w < 0:
         if osLastError() == OSErrorCode(EINTR): continue
         discard posix.close(fd)
@@ -900,7 +948,7 @@ given. Otherwise the token is written only to the --token-file.
         quit("isonim-tui-serve: cannot write the token file " & path, 1)
       off += int(w)
     discard fchmod(fd, Mode(0o600))
-    discard posix.close(fd)
+    fd
 
   proc main() =
     var port = 8765
@@ -974,14 +1022,14 @@ given. Otherwise the token is written only to the --token-file.
     # The token file exists before the listening line is printed, so a
     # supervisor that waits for that line can read it at once.
     if tokenFile.len > 0:
-      writeTokenFile(tokenFile, s.launchToken())
+      discard writeTokenFile(tokenFile, s.launchToken())
       tokenFileC = cast[cstring](allocShared0(tokenFile.len + 1))
       copyMem(tokenFileC, unsafeAddr tokenFile[0], tokenFile.len)
       var action: Sigaction
       action.sa_handler = removeTokenFileAndExit
       discard sigemptyset(action.sa_mask)
-      discard sigaction(SIGTERM, action, nil)
-      discard sigaction(SIGINT, action, nil)
+      for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT]:
+        discard sigaction(sig, action, nil)
     let bound = s.boundAddress()
     let host = if ':' in bound: "[" & bound & "]" else: bound
     # Token-free: this line is for supervisors and logs.
@@ -993,5 +1041,10 @@ given. Otherwise the token is written only to the --token-file.
     if printUrl and isatty(STDOUT_FILENO) == 1:
       echo "isonim-tui-serve open ", s.pageUrl()
     flushFile(stdout)
-    waitFor s.acceptLoop()
+    try:
+      waitFor s.acceptLoop()
+    finally:
+      # An error out of the accept loop ends the server: the file goes too.
+      if tokenFile.len > 0:
+        discard posix.unlink(tokenFile.cstring)
   main()

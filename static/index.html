@@ -3,9 +3,16 @@
   <head>
     <meta charset="utf-8" />
     <title>isonim-tui-serve</title>
+    <!--
+    Third-party assets: an exact version of a file the npm package ships
+    (not one the CDN minifies on request), each with its sha384 integrity
+    hash, so the browser refuses any other bytes.
+  -->
     <link
       rel="stylesheet"
-      href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.min.css"
+      href="https://cdn.jsdelivr.net/npm/xterm@5.3.0/css/xterm.css"
+      integrity="sha384-LJcOxlx9IMbNXDqJ2axpfEQKkAYbFjJfhXexLfiRJhjDU81mzgkiQq8rkV0j6dVh"
+      crossorigin="anonymous"
     />
     <style>
       body {
@@ -35,16 +42,32 @@
     <h1>isonim-tui-serve <small id="status">connecting...</small></h1>
     <div id="terminal"></div>
 
-    <script src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.min.js"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/xterm@5.3.0/lib/xterm.js"
+      integrity="sha384-/nfmYPUzWMS6v2atn8hbljz7NE0EI1iGx34lJaNzyVjWGDzMv+ciUZUeJpKA3Glc"
+      crossorigin="anonymous"
+    ></script>
     <!--
     The renderer that draws box-drawing and block elements ITSELF (WebGL, or
     canvas where WebGL is unavailable), and the Unicode 11 width table: then
     xterm.js's widths match an app's modern tables except for code points
     newer than Unicode 11.
   -->
-    <script src="https://cdn.jsdelivr.net/npm/xterm-addon-webgl@0.16.0/lib/xterm-addon-webgl.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/xterm-addon-canvas@0.5.0/lib/xterm-addon-canvas.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/xterm-addon-unicode11@0.6.0/lib/xterm-addon-unicode11.min.js"></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/xterm-addon-webgl@0.16.0/lib/xterm-addon-webgl.js"
+      integrity="sha384-hf25s1ek13fBu3cKRK4errQQ0JgJ5B2lsdtj/THwK1+4u5RWXREmV+GxF1EtC1kI"
+      crossorigin="anonymous"
+    ></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/xterm-addon-canvas@0.5.0/lib/xterm-addon-canvas.js"
+      integrity="sha384-ND2IphPRE0gkZf7vJMfdF4rBxW/MOvMFin6g2SBwZaXuNzYTctCeNzT0JyeEIfSi"
+      crossorigin="anonymous"
+    ></script>
+    <script
+      src="https://cdn.jsdelivr.net/npm/xterm-addon-unicode11@0.6.0/lib/xterm-addon-unicode11.js"
+      integrity="sha384-TRFd6VMCxgysJR064ejrzKZhZopm7WydOdc8FpH326xQa+kikhTCovIdbypt3L+p"
+      crossorigin="anonymous"
+    ></script>
     <script>
       /*
        * Reference HTML/JS bridge — pairs with isonim-tui's M26 WebDriver
@@ -164,9 +187,13 @@
         "/";
       const protocols = ["isonim-tui-serve"];
       if (launchToken) protocols.push("isonim-tui-serve.token." + launchToken);
-      /* For the browser suite: a second connection presents the same token. */
-      window.__ttyWsUrl = wsUrl;
-      window.__ttyProtocols = protocols;
+      /* For the browser suite only, which sets `window.__ttyTestHooks`
+       * before the page loads: a second connection presents the same
+       * token. A page opened any other way does not put it on `window`. */
+      if (window.__ttyTestHooks === true) {
+        window.__ttyWsUrl = wsUrl;
+        window.__ttyProtocols = protocols;
+      }
       const ws = new WebSocket(wsUrl, protocols);
       ws.binaryType = "arraybuffer";
 
