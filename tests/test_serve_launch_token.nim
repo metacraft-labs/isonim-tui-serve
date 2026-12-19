@@ -28,6 +28,14 @@
 ##      upgrade with the file's token succeeds and one without it is
 ##      refused; on a terminal the page URL with `#token=` is printed, and
 ##      `--no-print-url` suppresses it.
+##   8. The token file is removed on SIGHUP, SIGQUIT and SIGINT as well. A
+##      token file left by a server that was killed outright is replaced
+##      by the next launch; one held by a running server is not, and
+##      neither is a symlink to one.
+##   9. The reference page loads each third-party script and stylesheet
+##      from an exact version with a `sha384` integrity hash and
+##      `crossorigin="anonymous"`, and exposes the offered subprotocols
+##      to scripts only when the page runs with its test hooks enabled.
 ##
 ## Real stack, no mocks: the production server in-process, the CLI built
 ## from `src/` as a subprocess, real sockets, a real pseudo-terminal, and
@@ -599,3 +607,138 @@ suite "isonim-tui-serve: the launch token (SEC-919)":
       check token2.len == 2 * LaunchTokenBytes
       check token2 notin quiet
       removeDir(dir)
+
+  test "test_serve_cli_token_file_removed_on_other_signals":
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("signals")
+      for sig in [SIGHUP, SIGQUIT, SIGINT]:
+        checkpoint("signal " & $sig)
+        let path = dir / ("launch-" & $sig & ".token")
+        let p = startProcess(cliBinary(),
+          args = ["--port", "0", "--app", "cat", "--token-file", path],
+          options = {poStdErrToStdOut})
+        discard p.outputStream.readLine()
+        check fileExists(path)
+        discard posix.kill(Pid(p.processID), sig)
+        check p.waitForExit(ReplyTimeoutMs) != -1
+        p.close()
+        check not fileExists(path)
+      removeDir(dir)
+
+  test "test_serve_cli_token_file_replaces_a_stale_one":
+    ## A server killed with SIGKILL cannot remove its file. The next launch
+    ## with the same path replaces it with a new token, mode 0600.
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("stale")
+      let path = dir / "launch.token"
+      let first = startProcess(cliBinary(),
+        args = ["--port", "0", "--app", "cat", "--token-file", path],
+        options = {poStdErrToStdOut})
+      discard first.outputStream.readLine()
+      let stale = readFile(path).strip()
+      first.kill()
+      discard first.waitForExit(ReplyTimeoutMs)
+      first.close()
+      check readFile(path).strip() == stale
+      discard posix.chmod(path.cstring, Mode(0o644))
+      let second = startProcess(cliBinary(),
+        args = ["--port", "0", "--app", "cat", "--token-file", path],
+        options = {poStdErrToStdOut})
+      let line = second.outputStream.readLine()
+      check line.startsWith("isonim-tui-serve listening on http://127.0.0.1:")
+      let fresh = readFile(path).strip()
+      check fresh.len == 2 * LaunchTokenBytes
+      check fresh != stale
+      check fileMode(path) == 0o600
+      let port = portOf(line)
+      check upgrade(port, withToken(fresh)).startsWith("HTTP/1.1 101")
+      check upgrade(port, withToken(stale)).startsWith("HTTP/1.1 401")
+      discard stopAndCollect(second)
+      check not fileExists(path)
+      removeDir(dir)
+
+  test "test_serve_cli_token_file_refuses_a_live_one":
+    ## The file of a running server, and a symlink to a stale token file,
+    ## are refused; the running server keeps its token.
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("live")
+      let path = dir / "launch.token"
+      let first = startProcess(cliBinary(),
+        args = ["--port", "0", "--app", "cat", "--token-file", path],
+        options = {poStdErrToStdOut})
+      let line = first.outputStream.readLine()
+      let token = readFile(path).strip()
+      let r = runCliToExit(["--port", "0", "--app", "cat",
+                            "--token-file", path])
+      check r.exitCode != 0
+      check "listening on" notin r.output
+      check readFile(path).strip() == token
+      check upgrade(portOf(line), withToken(token)).startsWith("HTTP/1.1 101")
+      discard stopAndCollect(first)
+      # A symlink to a file that looks like a stale token file.
+      let target = dir / "looks-stale"
+      writeFile(target, 'a'.repeat(2 * LaunchTokenBytes) & "\n")
+      let link = dir / "link.token"
+      createSymlink(target, link)
+      let r2 = runCliToExit(["--port", "0", "--app", "cat",
+                             "--token-file", link])
+      check r2.exitCode != 0
+      check readFile(target) == 'a'.repeat(2 * LaunchTokenBytes) & "\n"
+      removeDir(dir)
+
+  test "test_serve_page_assets_carry_integrity":
+    let page = readFile(RepoRoot / "static" / "index.html")
+    var external = 0
+    var at = 0
+    while true:
+      let open = page.find('<', at)
+      if open < 0: break
+      let close = page.find('>', open)
+      if close < 0: break
+      let tag = page[open .. close]
+      at = close + 1
+      let isScript = tag.startsWith("<script")
+      let isLink = tag.startsWith("<link")
+      if not (isScript or isLink): continue
+      let attr = if isScript: "src=\"" else: "href=\""
+      let a = tag.find(attr)
+      if a < 0: continue
+      let url = tag[a + attr.len ..< tag.find('"', a + attr.len)]
+      if not (url.startsWith("https://") or url.startsWith("http://")):
+        continue
+      inc external
+      checkpoint(url)
+      check url.startsWith("https://")
+      check "integrity=\"sha384-" in tag
+      check "crossorigin=\"anonymous\"" in tag
+      # An exact version, and a file the package ships (not one the CDN
+      # minifies on request, whose bytes the hash cannot pin).
+      check ".min." notin url
+      var versioned = false
+      for part in url.split('/'):
+        let v = part.rfind('@')
+        if v > 0:
+          let nums = part[v + 1 .. ^1].split('.')
+          versioned = nums.len == 3 and nums[0].len > 0 and
+            nums[0].allCharsInSet(Digits) and nums[1].allCharsInSet(Digits) and
+            nums[2].allCharsInSet(Digits)
+      check versioned
+    check external >= 5
+
+  test "test_serve_page_test_hooks_gate":
+    ## The subprotocols (which carry the token) are put on `window` only
+    ## under `window.__ttyTestHooks === true`.
+    let page = readFile(RepoRoot / "static" / "index.html")
+    let assign = page.find("window.__ttyProtocols =")
+    check assign > 0
+    check page.count("window.__ttyProtocols") == 1
+    let gate = page.rfind("if (window.__ttyTestHooks === true)", 0, assign)
+    check gate > 0
+    check page.find('}', gate) > assign
+

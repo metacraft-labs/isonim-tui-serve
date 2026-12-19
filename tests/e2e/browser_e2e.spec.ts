@@ -202,6 +202,11 @@ test.describe("isonim-tui-serve: browser e2e", () => {
     page.on("console", (m) => consoleMsgs.push(`[${m.type()}] ${m.text()}`));
     page.on("pageerror", (e) => consoleMsgs.push(`[pageerror] ${e.message}`));
 
+    // The page's test hooks (the URL and subprotocols of its WebSocket),
+    // enabled before any of its scripts runs.
+    await page.addInitScript(() => {
+      (window as any).__ttyTestHooks = true;
+    });
     await page.goto(url, { waitUntil: "load" });
 
     // Wait for xterm.js to mount and the websocket to connect.
@@ -360,6 +365,22 @@ test.describe("isonim-tui-serve: browser e2e", () => {
     expect(declared.customGlyphs).toBe(declared.renderer !== "dom");
     expect(m![1]).toBe(declared.renderer);
     expect(["webgl", "canvas"]).toContain(declared.renderer);
+
+    // Without the test hooks the page connects all the same and puts
+    // nothing that carries the token on `window`.
+    const plain = await page.context().newPage();
+    await plain.goto(url, { waitUntil: "load" });
+    await plain.waitForFunction(
+      () => document.getElementById("status")?.textContent === "connected",
+      undefined,
+      { timeout: 20_000 },
+    );
+    const exposed = await plain.evaluate(() => {
+      const w = window as any;
+      return w.__ttyProtocols !== undefined || w.__ttyWsUrl !== undefined;
+    });
+    expect(exposed, "subprotocols on window without test hooks").toBe(false);
+    await plain.close();
 
     if (consoleMsgs.length > 0) {
       console.log("browser console output:\n" + consoleMsgs.join("\n"));
