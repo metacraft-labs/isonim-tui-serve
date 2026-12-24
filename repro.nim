@@ -218,6 +218,11 @@ type
     runtimeInputs: seq[string]
       ## Checkout paths the test reads at RUN time, declared on its
       ## execute edge (empty for a test that reads only its binary).
+    declaresNim: bool
+      ## Declares ``nim`` on the execute edge. An edge that declares a tool
+      ## gets a ``PATH`` with the declared tools ONLY, so this is for a test
+      ## that starts nothing but ``nim``. The bridge and CLI suites also need
+      ## ``cat`` and a C compiler; they declare nothing and inherit ``PATH``.
 
 const bridgePool = "isonim_tui_serve.bridge-serial"
 
@@ -286,7 +291,8 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   # socket), and checks that this binary was itself compiled with a
   # checkout-local nimcache. No OS gate. Run in parallel.
   ServeTestSpec(source: "tests/test_nimcache_is_worktree_local.nim",
-    binary: "build/test-bin/test_nimcache_is_worktree_local", pool: ""),
+    binary: "build/test-bin/test_nimcache_is_worktree_local", pool: "",
+    declaresNim: true),
   # The retired-API gate: reads the checkout's sources and Markdown at run
   # time (no socket, no child). No OS gate. Run in parallel.
   ServeTestSpec(source: "tests/test_no_legacy_isonim_apis.nim",
@@ -359,7 +365,7 @@ package isonim_tui_serve:
     discard serialPool
 
     proc emitTestPair(source, binary, pool, profile: string;
-                      runtimeInputs: seq[string];
+                      runtimeInputs: seq[string]; declaresNim: bool;
                       buildActions, executeActions: var seq[BuildActionDef]) =
       ## ``profile`` is the ``-d:`` the ``Justfile``'s ``_matrix`` passes:
       ## ``release`` keeps ``binary`` as given, ``debug`` appends ``_debug``
@@ -399,6 +405,8 @@ package isonim_tui_serve:
             actionId = "isonim_tui_serve.test_execute." & stem,
             extraInputs = runtimeInputs,
             registerImplicitName = false)
+      if declaresNim:
+        appendRegisteredActionToolIdentityRefs(executeEdge.id, ["nim"])
       executeActions.add(executeEdge)
 
     # ``just test`` ran ``_matrix orc release on`` and then
@@ -406,7 +414,8 @@ package isonim_tui_serve:
     for profile in ["release", "debug"]:
       for spec in serveTestSpecs:
         emitTestPair(spec.source, spec.binary, spec.pool, profile,
-          spec.runtimeInputs, testBuildActions, testExecuteActions)
+          spec.runtimeInputs, spec.declaresNim,
+          testBuildActions, testExecuteActions)
 
     # The two binaries ``just build`` has always produced besides the
     # suites, at the paths the Playwright suite spawns them from
