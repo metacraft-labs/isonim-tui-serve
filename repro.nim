@@ -186,14 +186,15 @@
 ## to exit 0. The pure-codec execute edges and every BUILD (compile) edge
 ## stay unpooled and parallel.
 ##
-## **Tool provisioning.** ``defaultToolProvisioning "path"`` matches the
-## canonical recipes: the nix dev shell puts ``nim`` + ``gcc`` on ``PATH``
-## (``nim`` is also needed at RUN time by the bridge test to compile its
-## fixture), so the weak-local PATH resolver is the right default. Without
-## it ``repro build`` refuses to run with "typed tool provisioning is
-## required for uses declarations".
+## **Tool provisioning.** On Linux and macOS the tools come from ``PATH``:
+## ``devEnv:`` activates the flake's dev shell, which puts ``nim`` and the C
+## compiler there. Suites that run ``nim`` themselves to compile a fixture or
+## the CLI need it at RUN time too. Windows has no flake shell, so the
+## declared tools are realized from pinned archives instead of taken from
+## whatever the machine has on ``PATH``.
 
 import repro_project_dsl
+import repro_dsl_stdlib/foreign_env
 
 # ``ct_test_nim_unittest`` supplies the ``buildNimUnittest.build(...)``
 # typed-tool used by every test BUILD edge and the ``edge.testBinary.run(...)``
@@ -309,7 +310,11 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
 ]
 
 package isonim_tui_serve:
-  defaultToolProvisioning "path"
+  devEnv:
+    when not defined(windows):
+      useFlakeDevShell()
+
+  defaultToolProvisioning(when defined(windows): "tarball" else: "path")
 
   uses:
     # Toolchain floor — the PATH-resolvable binaries the build needs.
