@@ -252,9 +252,10 @@ with no lock on it), which the new file replaces; a symlink is always
 refused. A program that embeds the server and publishes a token file
 with `publishLaunchToken` gets the signal handlers only by asking
 (`onSignals = true`, as this command does), since they are process-wide.
-`--token-file` with no path writes `$XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token` and refuses to
-start when `XDG_RUNTIME_DIR` is unset. A program that starts the server
-reads the token from the file and hands it to its client.
+`--token-file` with no path writes
+`$XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token` and refuses to start when
+`XDG_RUNTIME_DIR` is unset. A program that starts the server reads the token
+from the file and hands it to its client.
 
 The server listens on loopback (`127.0.0.1`) by default. `--address <ip>`
 names another interface, but listening on a non-loopback address requires
