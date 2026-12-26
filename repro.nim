@@ -89,6 +89,14 @@
 ##     — pure ``unittest`` codec round-trips (``import std/[…] + isonim_tui_serve``,
 ##     no I/O, no OS ``when``). Compile + run to exit 0 on every host,
 ##     including this Linux host. Unconditionally in the graph.
+##   * ``test_checks_for_windows`` — ``nim check`` of the library for a
+##     Windows target, with ``std/posix`` replaced by a module that is an
+##     error to import. It starts ``nim`` only and reads ``src`` at run time.
+##     No OS gate; unpooled.
+##   * ``test_token_file`` / ``test_serve_child_pipe`` — the token file and
+##     the pipes of a hosted app, with the test program itself as the other
+##     process. No OS gate: these two run the Windows code on Windows. They
+##     start children, so they share the bridge test's capacity-1 pool.
 ##   * ``test_serve_packet_bridge`` — the end-to-end integration test. It
 ##     guards its single ``test`` body with
 ##     ``when defined(windows): skip() else: <real body>``, so it COMPILES
@@ -236,6 +244,17 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
     binary: "build/test-bin/test_serve_element_tree_roundtrip", pool: ""),
   ServeTestSpec(source: "tests/test_serve_select_story_roundtrip.nim",
     binary: "build/test-bin/test_serve_select_story_roundtrip", pool: ""),
+  # The Windows target: ``nim check`` with ``std/posix`` refused. Starts
+  # ``nim`` only and reads ``src`` at run time.
+  ServeTestSpec(source: "tests/test_checks_for_windows.nim",
+    binary: "build/test-bin/test_checks_for_windows", pool: "",
+    runtimeInputs: @["src"], declaresNim: true),
+  # The token file and the hosted app's pipes, on every host, Windows
+  # included. Each starts copies of itself, so both are in the bridge pool.
+  ServeTestSpec(source: "tests/test_token_file.nim",
+    binary: "build/test-bin/test_token_file", pool: bridgePool),
+  ServeTestSpec(source: "tests/test_serve_child_pipe.nim",
+    binary: "build/test-bin/test_serve_child_pipe", pool: bridgePool),
   # The ``caps|`` declaration: the codec, then the declaration delivered
   # through the real bridge to the fixture on every connection. Binds
   # sockets and starts the fixture (rebuilding it from ``src`` and its own

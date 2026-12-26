@@ -31,7 +31,11 @@
 ## while one connection is served closes that connection only.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, httpcore, nativesockets,
-            posix, strutils, uri]
+            strutils, uri]
+when defined(windows):
+  from std/winlean import nil
+else:
+  from std/posix import nil
 
 const
   MaxRequestBody* = 64 * 1024
@@ -55,6 +59,14 @@ const
 type
   RequestCallback* = proc (request: Request): Future[void] {.closure, gcsafe.}
 
+proc shutdownSending(socket: SocketHandle) =
+  ## End the sending side only; what the peer still sends can be read.
+  when defined(windows):
+    const SD_SEND = 1.cint
+    discard winlean.shutdown(socket, SD_SEND)
+  else:
+    discard posix.shutdown(socket, posix.SHUT_WR)
+
 proc refuse(client: AsyncSocket; code: HttpCode;
             reason: string) {.async.} =
   ## Answer `code` and close the connection. Before the close, the sending
@@ -66,7 +78,7 @@ proc refuse(client: AsyncSocket; code: HttpCode;
   try:
     await Request(client: client).respond(code, reason,
       newHttpHeaders([("Connection", "close")]))
-    discard posix.shutdown(client.getFd(), SHUT_WR)
+    shutdownSending(client.getFd())
     let fd = AsyncFD(client.getFd())
     var buf = newString(4096)
     var drained = 0

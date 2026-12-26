@@ -27,9 +27,10 @@
 
 import std/[asynchttpserver, asyncdispatch, asyncnet, base64,
             httpcore, importutils, nativesockets, net, os, oserrors, osproc,
-            posix, strutils, sysrand]
+            strutils, sysrand, terminal]
 import std/sha1 as sha1Mod
 
+import ./isonim_tui_serve/child_pipe
 import ./isonim_tui_serve/packet
 import ./isonim_tui_serve/wsframe
 import ./isonim_tui_serve/story_dispatch
@@ -226,21 +227,16 @@ proc readHeader(headers: HttpHeaders; key: string): string =
 # Packet bridge
 # ---------------------------------------------------------------------------
 
-proc setNonBlocking(fd: cint) =
-  ## Mark `fd` non-blocking via fcntl(F_SETFL, O_NONBLOCK).
-  let flags = fcntl(fd, F_GETFL, 0)
-  if flags == -1: return
-  discard fcntl(fd, F_SETFL, flags or O_NONBLOCK)
-
 type
   BridgeStop = ref object
     ## Set by `bridgeOnce` when its connection is over, BEFORE the child's
-    ## descriptors are closed. The two readers below poll a raw descriptor
-    ## between `sleepAsync`s, and a descriptor number is reused by the next
-    ## connection as soon as it is closed: a reader that woke after the close
-    ## and read "its" number would take the NEXT connection's bytes — measured:
-    ## a second connection lost its app's first packet, the reply to the
-    ## client's first packet (its `caps|` declaration).
+    ## descriptors are closed. The two readers and the writer below poll a
+    ## raw descriptor between `sleepAsync`s, and a descriptor number is
+    ## reused by the next connection as soon as it is closed: a reader that
+    ## woke after the close and read "its" number would take the NEXT
+    ## connection's bytes — measured: a second connection lost its app's
+    ## first packet, the reply to the client's first packet (its `caps|`
+    ## declaration).
     stopped: bool
 
 proc forwardChildStdoutToWs(child: Process; client: AsyncSocket;
@@ -248,15 +244,13 @@ proc forwardChildStdoutToWs(child: Process; client: AsyncSocket;
   ## Read framed packets from the child's stdout (non-blocking) and
   ## forward them as WebSocket binary messages.
   var parser = initPacketParser()
-  let fd = cint(child.outputHandle)
-  setNonBlocking(fd)
-  var rawBuf: array[4096, byte]
+  let pipe = child.outputHandle
+  makePollable(pipe)
+  var chunk = ""
   while not stop.stopped:
-    let n = posix.read(fd, addr rawBuf[0], rawBuf.len)
-    if n > 0:
-      var s = newString(int(n))
-      for i in 0 ..< int(n): s[i] = char(rawBuf[i])
-      parser.feedString(s)
+    case readAvailable(pipe, chunk)
+    of pipeData:
+      parser.feedString(chunk)
       while parser.pendingPackets() > 0:
         let (ok, kind, payload) = parser.pop()
         if not ok: break
@@ -266,24 +260,36 @@ proc forwardChildStdoutToWs(child: Process; client: AsyncSocket;
           await client.send(frame)
         except OSError, IOError:
           return
-    elif n == 0:
+    of pipeClosed:
       # EOF — child closed stdout.
       return
-    else:
-      let e = osLastError()
-      if cint(e) == EAGAIN or cint(e) == EWOULDBLOCK:
-        # Yield to the dispatcher for ~10 ms; fresh bytes might be
-        # waiting after that.
-        await sleepAsync(10)
-        continue
-      if cint(e) == EINTR: continue
-      return
+    of pipeEmpty:
+      # Yield to the dispatcher for ~10 ms; fresh bytes might be
+      # waiting after that.
+      await sleepAsync(10)
 
-proc forwardWsToChildStdin(client: AsyncSocket; child: Process) {.async.} =
+proc writeToChild(pipe: FileHandle; data: string;
+                  stop: BridgeStop): Future[bool] {.async.} =
+  ## Write all of `data` to the child. While the pipe is full the dispatcher
+  ## runs on, so what the child writes meanwhile is still forwarded. False
+  ## when the child closed its end or the connection is over.
+  var start = 0
+  while start < data.len:
+    if stop.stopped: return false
+    let wrote = writeAvailable(pipe, data, start)
+    if wrote < 0: return false
+    if wrote == 0: await sleepAsync(1)
+    start += wrote
+  return true
+
+proc forwardWsToChildStdin(client: AsyncSocket; child: Process;
+                           stop: BridgeStop) {.async.} =
   ## Read WebSocket frames from the client and forward each binary
   ## message's payload (which is itself one framed packet) to the
   ## child process's stdin.
   var dec = initWsFrameDecoder()
+  let pipe = child.inputHandle
+  makeWritable(pipe)
   let clientFd = AsyncFD(getFd(client))
   while not client.isClosed:
     # Read directly from the underlying AsyncFD: `client.recv()` /
@@ -303,17 +309,7 @@ proc forwardWsToChildStdin(client: AsyncSocket; child: Process) {.async.} =
       if msg.opcode == wsOpClose:
         return
       if msg.opcode == wsOpBinary or msg.opcode == wsOpText:
-        let inFd = cint(child.inputHandle)
-        var off = 0
-        while off < msg.payload.len:
-          let p = cast[pointer](cast[uint](unsafeAddr msg.payload[0]) +
-                                uint(off))
-          let w = posix.write(inFd, p, msg.payload.len - off)
-          if w <= 0:
-            let e = osLastError()
-            if cint(e) == EINTR: continue
-            return
-          off += int(w)
+        if not await writeToChild(pipe, msg.payload, stop): return
     if dec.closeCode != 0:
       # The decoder refused a frame: by its length (`MaxWsFramePayload`),
       # or by an undefined opcode or a reserved bit in its first byte. The
@@ -341,7 +337,7 @@ proc drainChildStderr(child: Process; stop: BridgeStop) {.async.} =
   ## hosted app's.
   ##
   ## NO-OP WHEN THE CHILD HAS ONLY ONE PIPE. `startProcess` with
-  ## `poStdErrToStdOut` sets `errHandle = outHandle` (osproc, POSIX branch) —
+  ## `poStdErrToStdOut` sets `errHandle = outHandle` (osproc) —
   ## the same fd under two names, not two fds. There is then no second pipe
   ## that can fill, so the hang above is not reachable and this proc has
   ## nothing to prevent; what it *would* do is become a second reader of the
@@ -353,34 +349,27 @@ proc drainChildStderr(child: Process; stop: BridgeStop) {.async.} =
   ## The check lives HERE rather than at the call sites because `AppLauncher`
   ## is supplied by the host: this library cannot choose the child's process
   ## options, only refuse to read a pipe that is already being read.
-  let fd = cint(child.errorHandle)
-  if fd == cint(child.outputHandle):
+  let pipe = child.errorHandle
+  if pipe == child.outputHandle:
     return
-  setNonBlocking(fd)
-  var rawBuf: array[4096, byte]
+  makePollable(pipe)
+  var chunk = ""
   while not stop.stopped:
-    let n = posix.read(fd, addr rawBuf[0], rawBuf.len)
-    if n > 0:
-      var s = newString(int(n))
-      for i in 0 ..< int(n): s[i] = char(rawBuf[i])
-      for line in s.splitLines():
+    case readAvailable(pipe, chunk)
+    of pipeData:
+      for line in chunk.splitLines():
         if line.len > 0:
           try: stderr.writeLine("[app] " & line) except IOError: discard
-    elif n == 0:
+    of pipeClosed:
       return
-    else:
-      let e = osLastError()
-      if cint(e) == EAGAIN or cint(e) == EWOULDBLOCK:
-        await sleepAsync(20)
-        continue
-      if cint(e) == EINTR: continue
-      return
+    of pipeEmpty:
+      await sleepAsync(20)
 
 proc bridgeOnce(client: AsyncSocket; child: Process) {.async.} =
   ## Run the two halves concurrently until either side hangs up.
   let stop = BridgeStop()
   let outFut = forwardChildStdoutToWs(child, client, stop)
-  let inFut = forwardWsToChildStdin(client, child)
+  let inFut = forwardWsToChildStdin(client, child, stop)
   # Not awaited by the bridge: a hosted app that never writes to stderr would
   # otherwise keep the connection open after both real halves had finished.
   # It ends at EOF, or at `stop` (below), before the descriptor is closed.
@@ -878,13 +867,16 @@ Usage: isonim_tui_serve --app <command> [options]
                      this command refuses any non-loopback address.
   --static <dir>     directory of static files to serve (default static)
   --token-file [path]
-                     write this launch's token to <path>, mode 0600, and
-                     remove it when the server ends (SIGINT, SIGTERM,
-                     SIGHUP, SIGQUIT or an error). An existing path is
+                     write this launch's token to <path>, readable by this
+                     user only (mode 0600), and remove it when the server
+                     ends (SIGINT, SIGTERM, SIGHUP, SIGQUIT or an error;
+                     on Windows Ctrl+C, Ctrl+Break, the console closing
+                     or an error). An existing path is
                      refused, unless it is a token file left by a server
                      that no longer runs; a symlink is always refused.
                      Without a path:
-                     $XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token. Every
+                     $XDG_RUNTIME_DIR/isonim-tui-serve-<pid>.token, or that
+                     name in %LOCALAPPDATA%\Temp on Windows. Every
                      WebSocket client must present the token.
   --no-print-url     do not print the page URL (it carries the token) even
                      when standard output is a terminal
@@ -982,7 +974,7 @@ given. Otherwise the token is written only to the --token-file.
     if tokenFile.len > 0:
       echo "isonim-tui-serve launch token in ", tokenFile
     # The URL with the token goes to a terminal only, for a local human.
-    if printUrl and isatty(STDOUT_FILENO) == 1:
+    if printUrl and isatty(stdout):
       echo "isonim-tui-serve open ", s.pageUrl()
     flushFile(stdout)
     try:
