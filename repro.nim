@@ -231,6 +231,9 @@ type
       ## gets a ``PATH`` with the declared tools ONLY, so this is for a test
       ## that starts nothing but ``nim``. The bridge and CLI suites also need
       ## ``cat`` and a C compiler; they declare nothing and inherit ``PATH``.
+    networkReason: string
+      ## Why the execute edge declares network use (empty: its network stays
+      ## closed). The declaration opens the network for the whole step.
 
 const bridgePool = "isonim_tui_serve.bridge-serial"
 
@@ -282,10 +285,17 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   # upgrade requests. Binds real sockets, starts a real child, and compiles
   # and runs the CLI from ``src`` (``nim`` at run time, like the fixture
   # above), so it shares the bridge pool and declares ``src`` as a run-time
-  # input.
+  # input. It also listens on ``localhost``: glibc may look that name up by
+  # connecting a socket to ``127.0.0.1`` port 0, which sends nothing. The
+  # engine refuses that connect in a step with a closed network, so this
+  # suite's two Linux steps (release, debug) run with the network open. Remove
+  # ``networkReason`` here once the engine handles a loopback connect to
+  # port 0.
   ServeTestSpec(source: "tests/test_serve_binds_loopback_by_default.nim",
     binary: "build/test-bin/test_serve_binds_loopback_by_default",
-    pool: bridgePool, runtimeInputs: @["src"]),
+    pool: bridgePool, runtimeInputs: @["src"],
+    networkReason: (when defined(linux):
+      "looking up localhost connects to 127.0.0.1 port 0" else: "")),
   # A WebSocket upgrade from a foreign Origin is refused before the
   # protocol switch. Binds a real socket and starts ``cat`` when the
   # upgrade is accepted, so it shares the bridge pool.
@@ -385,6 +395,7 @@ package isonim_tui_serve:
 
     proc emitTestPair(source, binary, pool, profile: string;
                       runtimeInputs: seq[string]; declaresNim: bool;
+                      networkReason: string;
                       buildActions, executeActions: var seq[BuildActionDef]) =
       ## ``profile`` is the ``-d:`` the ``Justfile``'s ``_matrix`` passes:
       ## ``release`` keeps ``binary`` as given, ``debug`` appends ``_debug``
@@ -426,6 +437,8 @@ package isonim_tui_serve:
             registerImplicitName = false)
       if declaresNim:
         appendRegisteredActionToolIdentityRefs(executeEdge.id, ["nim"])
+      if networkReason.len > 0:
+        withNetworkEscapeHatch(executeEdge, networkReason)
       executeActions.add(executeEdge)
 
     # ``just test`` ran ``_matrix orc release on`` and then
@@ -433,7 +446,7 @@ package isonim_tui_serve:
     for profile in ["release", "debug"]:
       for spec in serveTestSpecs:
         emitTestPair(spec.source, spec.binary, spec.pool, profile,
-          spec.runtimeInputs, spec.declaresNim,
+          spec.runtimeInputs, spec.declaresNim, spec.networkReason,
           testBuildActions, testExecuteActions)
 
     # The two binaries ``just build`` has always produced besides the
