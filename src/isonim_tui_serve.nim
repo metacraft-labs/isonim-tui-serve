@@ -762,6 +762,17 @@ proc launchToken*(s: Server): string =
   ## the client this server is for, and do not log it.
   s.token
 
+proc releaseStoredSocket(httpServer: AsyncHttpServer) =
+  ## Close the socket `asynchttpserver.listen` stored, when it stored one.
+  ## That proc assigns the socket before `bindAddr`, so a failed bind
+  ## leaves an open descriptor there. `AsyncHttpServer.close` dereferences
+  ## the field, and `newAsyncSocket` itself can fail before anything is
+  ## stored, so a nil field is left alone. Closing an already-closed
+  ## socket (one a previous attempt stored) is a no-op.
+  privateAccess(AsyncHttpServer)
+  if not httpServer.socket.isNil:
+    httpServer.close()
+
 proc listen*(s: Server) =
   ## Bind and listen, WITHOUT accepting anything yet.
   ##
@@ -778,10 +789,22 @@ proc listen*(s: Server) =
   ##
   ## Raises `NonLoopbackBindError`, before any socket exists, when
   ## `cfg.address` is not loopback and `cfg.authCheck` is nil.
+  ## A bind failure (`EADDRINUSE`, `EADDRNOTAVAIL`, ...) is raised
+  ## unchanged, after the socket stored before `bindAddr` is closed, so a
+  ## retry does not leak a descriptor.
   if s.listening:
     return
   requireBindAllowed(s.cfg)
-  s.httpServer.listen(s.cfg.port, s.cfg.address, bindDomain(s.cfg.address))
+  try:
+    s.httpServer.listen(s.cfg.port, s.cfg.address, bindDomain(s.cfg.address))
+  except CatchableError as err:
+    # The socket is already stored. Release it, then re-raise that same
+    # error object so a cleanup failure cannot replace the bind error.
+    try:
+      releaseStoredSocket(s.httpServer)
+    except CatchableError:
+      discard
+    raise err
   s.listening = true
 
 proc boundPort*(s: Server): Port =
