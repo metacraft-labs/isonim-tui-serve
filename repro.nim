@@ -122,6 +122,11 @@
 ##     gating plain and upgrade requests, and the CLI (compiled from ``src``
 ##     at run time). ``when defined(windows): skip()`` per socket test, like
 ##     the bridge suites, and in the same capacity-1 pool.
+##   * ``test_listen_failure_frees_socket`` — a failed bind must close the
+##     socket ``asynchttpserver.listen`` stored before ``bindAddr``. Counts
+##     ``/proc/self/fd`` around several refused listens and one ``close``.
+##     Holds a real port, so it shares the bridge pool.
+##     ``when not defined(linux): skip()`` per test.
 ##   * ``test_serve_refuses_foreign_origin`` — the WebSocket ``Origin``
 ##     check: a raw upgrade against ``Port(0)`` whose ``Origin`` is not one
 ##     of the bridge's own (or listed in ``allowedOrigins``) is a 403
@@ -296,6 +301,12 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
     pool: bridgePool, runtimeInputs: @["src"],
     networkReason: (when defined(linux):
       "looking up localhost connects to 127.0.0.1 port 0" else: "")),
+  # A failed bind must close the socket ``asynchttpserver.listen`` stored
+  # before ``bindAddr``. Counts ``/proc/self/fd`` around several refused
+  # listens and one ``close`` (serial: it holds a real port).
+  ServeTestSpec(source: "tests/test_listen_failure_frees_socket.nim",
+    binary: "build/test-bin/test_listen_failure_frees_socket",
+    pool: bridgePool),
   # A WebSocket upgrade from a foreign Origin is refused before the
   # protocol switch. Binds a real socket and starts ``cat`` when the
   # upgrade is accepted, so it shares the bridge pool.

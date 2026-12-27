@@ -190,6 +190,8 @@ tests/
   test_serve_binds_loopback_by_default.nim
                                      # loopback default, non-loopback
                                      # refusal, authCheck, CLI
+  test_listen_failure_frees_socket.nim
+                                     # a failed bind closes its socket
   test_serve_refuses_foreign_origin.nim
                                      # foreign Origin refused; own
                                      # origins, no Origin, and
