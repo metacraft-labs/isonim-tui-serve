@@ -747,6 +747,100 @@ suite "isonim-tui-serve: HTTP handshake, static files and connection end":
       server.close()
       pumpDispatcher(100)
 
+  test "test_static_relative_path_refuses_every_form_that_leaves_the_directory":
+    ## The Windows forms are checked on every host: `dosPaths` selects them.
+    for path in ["/../s", "/a/../../s", "/a/..", "/a\0b"]:
+      checkpoint(path)
+      check staticRelativePath(path, dosPaths = false) == ""
+      check staticRelativePath(path, dosPaths = true) == ""
+    for path in ["/a\\..\\..\\s", "/..\\s", "/a/..\\s", "/C:/s", "/C:\\s",
+                 "/C:s", "/\\C:\\s", "/index.html::$DATA", "/a/.. /s", "/.../s"]:
+      checkpoint(path)
+      check staticRelativePath(path, dosPaths = true) == ""
+    for (path, relative) in [("/index.html", "index.html"),
+                             ("/a/b..c/d.js", "a/b..c/d.js"),
+                             ("//etc/hosts", "etc/hosts"),
+                             ("/./a.js", "./a.js")]:
+      checkpoint(path)
+      check staticRelativePath(path, dosPaths = false) == relative
+      check staticRelativePath(path, dosPaths = true) == relative
+    check staticRelativePath("/\\\\host\\share\\s", dosPaths = true) ==
+      "host\\share\\s"
+    check staticRelativePath("/a\\b:c", dosPaths = false) == "a\\b:c"
+
+  test "test_serve_static_serves_only_files_that_resolve_inside_static_dir":
+    ## A link that stays inside `staticDir` is served, one that leaves it is
+    ## not found, and so is a sibling directory whose name begins like it.
+    when defined(windows):
+      skip()
+    else:
+      let root = getTempDir() / ("isonim_tui_serve_link_" & $getpid())
+      createDir(root / "pub")
+      createDir(root / "pub-other")
+      defer: removeDir(root)
+      writeFile(root / "pub" / "index.html", "public")
+      writeFile(root / "secret.txt", "SECRET-OUTSIDE-STATIC-DIR")
+      writeFile(root / "pub-other" / "x.txt", "SECRET-OUTSIDE-STATIC-DIR")
+      createSymlink(root / "pub" / "index.html", root / "pub" / "in.html")
+      createSymlink(root / "secret.txt", root / "pub" / "out.txt")
+      createSymlink(root / "pub-other", root / "pub" / "outdir")
+      # `staticDir` itself may be reached through a link.
+      createSymlink(root / "pub", root / "served")
+      let server = startServer(ServeConfig(
+        port: Port(0), address: "127.0.0.1", staticDir: root / "served",
+        launchApp: nil))
+      let port = int(server.boundPort())
+      for path in ["/", "/index.html", "/in.html"]:
+        checkpoint(path)
+        let resp = waitFor rawExchange(port, getRequest(port, path))
+        check resp.startsWith("HTTP/1.1 200")
+        check resp.endsWith("\r\n\r\npublic")
+      for path in ["/out.txt", "/outdir/x.txt", "/missing.txt", "/outdir"]:
+        checkpoint(path)
+        let resp = waitFor rawExchange(port, getRequest(port, path))
+        check resp.startsWith("HTTP/1.1 404")
+        check "SECRET" notin resp
+      server.close()
+      pumpDispatcher(100)
+
+  test "test_serve_static_refuses_every_spelling_of_a_file_outside":
+    ## Over HTTP, on every host: backslash, drive and percent-encoded forms.
+    ## A percent-encoded path is not decoded, so it names a file with `%` in
+    ## its name. A path with a segment that starts with `..` is a bad request
+    ## (400); any other is not found (404).
+    let root = getTempDir() / ("isonim_tui_serve_forms_" & $getCurrentProcessId())
+    createDir(root / "pub" / "a")
+    defer: removeDir(root)
+    writeFile(root / "pub" / "index.html", "public")
+    writeFile(root / "pub" / "100%25.txt", "percent")
+    writeFile(root / "secret.txt", "SECRET-OUTSIDE-STATIC-DIR")
+    let server = startServer(ServeConfig(
+      port: Port(0), address: "127.0.0.1", staticDir: root / "pub",
+      launchApp: nil))
+    let port = int(server.boundPort())
+    let absolute = (root / "secret.txt").replace('\\', '/')
+    for path in ["/../secret.txt", "/a/../../secret.txt",
+                 "/..\\secret.txt", "/a\\..\\..\\secret.txt", "/a/..\\..\\secret.txt",
+                 "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/%2e%2e%2fsecret.txt",
+                 "/%2e%2e%5csecret.txt", "/..%5csecret.txt",
+                 "/%252e%252e%252fsecret.txt",
+                 "/" & absolute, "/" & absolute.replace('/', '\\'),
+                 "/" & absolute.replace(":", "%3a").replace("/", "%5c"),
+                 "/C:/secret.txt", "/C:\\secret.txt", "/C:secret.txt",
+                 "/C%3a%5csecret.txt", "/\\\\?\\" & absolute.replace('/', '\\')]:
+      checkpoint(path)
+      let resp = waitFor rawExchange(port, getRequest(port, path))
+      check resp.startsWith(if "/.." in path: "HTTP/1.1 400"
+                            else: "HTTP/1.1 404")
+      check "SECRET" notin resp
+    for (path, body) in [("/index.html", "public"), ("/100%25.txt", "percent")]:
+      checkpoint(path)
+      let resp = waitFor rawExchange(port, getRequest(port, path))
+      check resp.startsWith("HTTP/1.1 200")
+      check resp.endsWith("\r\n\r\n" & body)
+    server.close()
+    pumpDispatcher(100)
+
   test "test_serve_without_static_dir_serves_no_files_from_cwd":
     ## `staticDir` is optional when `staticFiles` is set; left empty, it
     ## names no directory — in particular not the working directory.

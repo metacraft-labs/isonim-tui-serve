@@ -409,11 +409,46 @@ proc mimeForPath(path: string): string =
   elif path.endsWith(".css"): "text/css"
   else: "application/octet-stream"
 
+proc staticRelativePath*(urlPath: string;
+                         dosPaths = doslikeFileSystem): string =
+  ## `urlPath` as a path relative to `staticDir`, or "" when it names
+  ## something else: a `..` segment, a NUL, or, under `dosPaths`, a `:` (a
+  ## drive or a file stream) or a segment of dots and spaces only, which
+  ## Windows shortens. With `dosPaths` a backslash separates segments as `/`
+  ## does; elsewhere it is an ordinary character of a file name.
+  let seps = if dosPaths: {'/', '\\'} else: {'/'}
+  let relative = urlPath.strip(trailing = false, chars = seps)
+  if '\0' in relative or (dosPaths and ':' in relative):
+    return ""
+  for segment in relative.split(seps):
+    if segment == "..":
+      return ""
+    if dosPaths and segment.len > 1 and segment.allCharsInSet({'.', ' '}):
+      return ""
+  relative
+
+proc staticFilePath*(staticDir, urlPath: string): string =
+  ## The file `urlPath` names inside `staticDir`, resolved (symlinks too,
+  ## where `expandFilename` follows them), or "" when there is none or it
+  ## lies outside the resolved `staticDir`.
+  let relative = staticRelativePath(urlPath)
+  if staticDir.len == 0 or relative.len == 0:
+    return ""
+  try:
+    var root = expandFilename(staticDir)
+    if not root.endsWith(DirSep):
+      root.add DirSep
+    let full = expandFilename(staticDir / relative)
+    if full.startsWith(root) and fileExists(full): full else: ""
+  except OSError:
+    ""
+
 proc serveStatic(req: Request; cfg: ServeConfig) {.async.} =
   ## Serve a single file: from `cfg.staticFiles` if the path is in the
   ## in-memory bundle, otherwise from `cfg.staticDir`. For the bridge demo we
   ## map "/" → "index.html" and any other path → that file under
-  ## `staticDir`. No directory traversal — paths must be relative.
+  ## `staticDir`. Only a file that lies inside `staticDir` once resolved is
+  ## served (`staticFilePath`).
   var path = req.url.path
   if path == "/" or path == "":
     path = "/index.html"
@@ -429,12 +464,8 @@ proc serveStatic(req: Request; cfg: ServeConfig) {.async.} =
       var headers = newHttpHeaders([("Content-Type", mime)])
       await req.respond(Http200, f.body, headers)
       return
-  let staticDir = cfg.staticDir
-  if staticDir.len == 0:
-    await req.respond(Http404, "not found: " & path)
-    return
-  let full = staticDir / path[1 ..^ 1]
-  if not fileExists(full):
+  let full = staticFilePath(cfg.staticDir, path)
+  if full.len == 0:
     await req.respond(Http404, "not found: " & path)
     return
   let body = readFile(full)
