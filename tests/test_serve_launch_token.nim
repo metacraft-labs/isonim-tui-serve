@@ -339,7 +339,7 @@ proc runOnTerminal(args: seq[string]; want, tokenPath: string;
 # Tests
 # ---------------------------------------------------------------------------
 
-suite "isonim-tui-serve: the launch token (SEC-919)":
+suite "isonim-tui-serve: a connection needs the launch token":
 
   test "test_serve_upgrade_without_launch_token_is_refused":
     when defined(windows):

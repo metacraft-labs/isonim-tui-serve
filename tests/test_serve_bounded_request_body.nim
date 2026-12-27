@@ -208,7 +208,7 @@ proc cliBinary(): string =
 # Tests
 # ---------------------------------------------------------------------------
 
-suite "isonim-tui-serve: request bodies within a cap (SEC-587)":
+suite "isonim-tui-serve: a request body stays within its cap":
 
   test "test_serve_chunked_body_within_cap_is_read":
     when defined(windows):
