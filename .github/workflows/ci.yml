@@ -17,6 +17,18 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # macOS arm64: temporary exception, runs on GitHub's hosted runner.
+  # Owner: promotions. Follow-up: the leg returns to our own runners when
+  # their capacity is back.
+  choose-macos:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
+    with:
+      preferred: macos-26
+      fallback: '["self-hosted","macos","arm64"]'
+
   # Linux arm64 jobs run on GitHub's own ARM runners. The called workflow
   # makes the choice, with a self-hosted runner as the fallback.
   choose-linux-arm64:
@@ -31,7 +43,7 @@ jobs:
   lint:
     name: Lint
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: choose-linux-arm64
+    needs: [choose-linux-arm64, choose-macos]
     permissions:
       contents: read
     strategy:
@@ -44,7 +56,7 @@ jobs:
             [self-hosted, macos, arm64],
           ]
     # `linux-arm64` stands for the runner choose-linux-arm64 names.
-    runs-on: ${{ matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Setup Nix
@@ -71,7 +83,7 @@ jobs:
   test:
     name: Test (orc/release+debug/threads:on)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: choose-linux-arm64
+    needs: [choose-linux-arm64, choose-macos]
     permissions:
       contents: read
     strategy:
@@ -84,7 +96,7 @@ jobs:
             [self-hosted, macos, arm64],
           ]
     # `linux-arm64` stands for the runner choose-linux-arm64 names.
-    runs-on: ${{ matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Setup Nix
@@ -104,7 +116,7 @@ jobs:
   playwright-e2e:
     name: Playwright e2e (browser drives xterm.js against bridge)
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: choose-linux-arm64
+    needs: [choose-linux-arm64, choose-macos]
     permissions:
       contents: read
     strategy:
@@ -117,7 +129,7 @@ jobs:
             [self-hosted, macos, arm64],
           ]
     # `linux-arm64` stands for the runner choose-linux-arm64 names.
-    runs-on: ${{ matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Setup Nix
@@ -158,7 +170,7 @@ jobs:
   charter-matrix:
     name: Charter (${{ matrix.mm }}/${{ matrix.mode }}/threads:${{ matrix.threads }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    needs: choose-linux-arm64
+    needs: [choose-linux-arm64, choose-macos]
     permissions:
       contents: read
     strategy:
@@ -174,7 +186,7 @@ jobs:
             [self-hosted, macos, arm64],
           ]
     # `linux-arm64` stands for the runner choose-linux-arm64 names.
-    runs-on: ${{ matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || matrix.runner == 'linux-arm64' && fromJSON(needs.choose-linux-arm64.outputs.runs_on) || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Setup Nix
