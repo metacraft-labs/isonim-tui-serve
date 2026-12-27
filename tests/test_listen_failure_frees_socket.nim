@@ -29,7 +29,10 @@
 ## that open is not mistaken for a leaked socket.
 
 import std/[asyncnet, nativesockets, net, os, unittest]
-from std/posix import EADDRINUSE
+when defined(linux):
+  # Guarded like test_token_file: the suite is in the build graph on every
+  # platform (it skips off Linux), and only the Linux body uses EADDRINUSE.
+  from std/posix import EADDRINUSE
 
 import isonim_tui_serve
 
