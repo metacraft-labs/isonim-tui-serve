@@ -950,21 +950,38 @@ given. Otherwise the token is written only to the --token-file.
     var wantTokenFile = false
     var printUrl = true
     var i = 1
+
+    proc requireValue(opt: string): string =
+      ## The next argument, or a refusal that names `opt` when it is missing.
+      inc i
+      if i > paramCount():
+        quit("isonim-tui-serve: " & opt & ": missing value", 1)
+      paramStr(i)
+
+    proc parsePort(raw: string): int =
+      ## `--port` is a whole number from 0 to 65535. 0 lets the kernel pick.
+      ## `Port` keeps the lower 16 bits, so a value outside that range must
+      ## be refused here, before anything listens.
+      try:
+        result = parseInt(raw)
+      except ValueError:
+        quit("isonim-tui-serve: --port: expected a whole number from 0 to 65535",
+             1)
+      if result < 0 or result > 65535:
+        quit("isonim-tui-serve: --port: expected a whole number from 0 to 65535",
+             1)
+
     while i <= paramCount():
       let arg = paramStr(i)
       case arg
       of "--port":
-        inc i
-        port = parseInt(paramStr(i))
+        port = parsePort(requireValue("--port"))
       of "--address":
-        inc i
-        address = paramStr(i)
+        address = requireValue("--address")
       of "--static":
-        inc i
-        staticDir = paramStr(i)
+        staticDir = requireValue("--static")
       of "--app":
-        inc i
-        appCmd = paramStr(i)
+        appCmd = requireValue("--app")
       of "--token-file":
         wantTokenFile = true
         if i < paramCount() and not paramStr(i + 1).startsWith("--"):
