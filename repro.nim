@@ -149,6 +149,12 @@
 ##     bodies within it are served. Binds real sockets, and compiles and
 ##     runs the CLI from ``src`` at run time, so it shares the bridge pool
 ##     and declares ``src``. ``when defined(windows): skip()`` per test.
+##   * ``test_serve_cli_option_values`` — the CLI's option values:
+##     ``--port`` is a whole number from 0 to 65535, and ``--port``,
+##     ``--address``, ``--static`` and ``--app`` with no value are refused
+##     before anything listens. Compiles and runs the CLI from ``src`` at
+##     run time and binds a socket for the accepted ports, so it shares
+##     the bridge pool and declares ``src``. Runs on every host.
 ##   * ``test_nimcache_is_worktree_local`` — the worktree-local nimcache
 ##     contract of the repo-root ``config.nims``. It probes the real
 ##     compiler with ``nim dump`` (config evaluation only: no compile, no
@@ -325,6 +331,14 @@ const serveTestSpecs: seq[ServeTestSpec] = @[
   # shares the bridge pool and declares ``src`` as a run-time input.
   ServeTestSpec(source: "tests/test_serve_bounded_request_body.nim",
     binary: "build/test-bin/test_serve_bounded_request_body",
+    pool: bridgePool, runtimeInputs: @["src"]),
+  # The CLI's option values: `--port` is a whole number from 0 to 65535,
+  # and `--port`, `--address`, `--static` and `--app` with no value are
+  # refused. Compiles and runs the CLI from `src` (`nim` at run time) and
+  # binds a socket for the accepted ports, so it shares the bridge pool
+  # and declares `src` as a run-time input.
+  ServeTestSpec(source: "tests/test_serve_cli_option_values.nim",
+    binary: "build/test-bin/test_serve_cli_option_values",
     pool: bridgePool, runtimeInputs: @["src"]),
   # The worktree-local nimcache contract (``config.nims``): probes the real
   # compiler with ``nim dump`` (config evaluation only, no compile, no

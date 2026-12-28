@@ -205,6 +205,8 @@ tests/
                                      # bodies past the cap refused
                                      # (413), within it served; an
                                      # ambiguous length refused (400)
+  test_serve_cli_option_values.nim    # --port 0..65535; a missing
+                                     # option value refused
   test_serve_packet_framing.nim       # codec round-trip (no I/O)
   test_serve_wsframe_round_trip.nim   # ws codec round-trip, frame
                                      # length bounds, opcode and
