@@ -16,10 +16,11 @@
  *   5. Declare itself first: a `caps|` packet naming a renderer that draws
  *      box and block glyphs itself (WebGL or canvas) and the Unicode 11
  *      width table, which the hosted app decodes ahead of any input.
- *   6. Take the launch token from the URL the bridge hands out (the bridge
- *      writes it to its `--token-file`; the page URL carries it in the
- *      fragment), remove it from the address bar, and present it on the
- *      upgrade. A WebSocket opened without it does not connect.
+ *   6. Take the launch token from the page URL, which carries it in the
+ *      fragment, `#token=<hex>` (the bridge's `--token-file`, where this
+ *      test reads it, holds only the token), remove it from the address
+ *      bar, and present it on the upgrade. A WebSocket opened without it
+ *      does not connect.
  *
  * Real-stack: real Chromium, real WebSocket, real bridge process,
  * real subprocess fixture. No mocks anywhere.

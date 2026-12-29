@@ -33,7 +33,12 @@
 ##      by the next launch with a new file (another inode), never written
 ##      into; one held by a running server is not, and neither is a
 ##      symlink to one. The file is mode 0600 even under umask 0, and a
-##      refused launch leaves no temporary file beside the path.
+##      refused launch leaves no temporary file beside the path. A plain
+##      file that is not exactly a token (another length, upper case, no
+##      newline, a token with more after it) is refused and left byte for
+##      byte as it was. A server removes only its own file: when another
+##      file has been put at the path since, SIGTERM and
+##      `removeLaunchTokenFile` leave that file in place.
 ##  10. The library installs no signal handler unless asked:
 ##      `publishLaunchToken` without `onSignals` leaves SIGTERM, SIGINT,
 ##      SIGHUP and SIGQUIT as they were; `removeLaunchTokenFile` removes
@@ -334,6 +339,18 @@ proc runOnTerminal(args: seq[string]; want, tokenPath: string;
   var status: cint
   discard waitpid(pid, status, 0)
   discard posix.close(master)
+
+when not defined(windows):
+  # The child mode of `test_serve_token_file_removal_leaves_a_successors_file`:
+  # publish, put another file at the path, then remove.
+  if paramCount() == 2 and paramStr(1) == "--publish-replace-remove":
+    let path = paramStr(2)
+    publishLaunchToken(path, 'e'.repeat(2 * LaunchTokenBytes))
+    removeFile(path)
+    writeFile(path, 'd'.repeat(2 * LaunchTokenBytes) & "\n")
+    removeLaunchTokenFile()
+    echo "replaced"
+    quit(0)
 
 # ---------------------------------------------------------------------------
 # Tests
@@ -761,6 +778,79 @@ suite "isonim-tui-serve: a connection needs the launch token":
                              "--token-file", link])
       check r2.exitCode != 0
       check readFile(target) == 'a'.repeat(2 * LaunchTokenBytes) & "\n"
+      removeDir(dir)
+
+  test "test_serve_cli_token_file_refuses_a_plain_file_and_leaves_it":
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("plain")
+      let token = 'c'.repeat(2 * LaunchTokenBytes)
+      for (label, text) in [
+          ("one line of text", "keep\n"),
+          ("empty", ""),
+          ("upper case", token.toUpperAscii() & "\n"),
+          ("no newline", token),
+          ("one digit short", token[1 .. ^1] & "\n"),
+          ("more after the token", token & "\nmore\n"),
+          ("a non-hex digit", token[0 ..< ^1] & "g\n")]:
+        checkpoint(label)
+        let path = dir / "plain.token"
+        writeFile(path, text)
+        let before = inodeOf(path)
+        let r = runCliToExit(["--port", "0", "--app", "cat",
+                              "--token-file", path])
+        check r.exitCode != 0
+        check "listening on" notin r.output
+        check "is not a stale token file" in r.output
+        check readFile(path) == text
+        check inodeOf(path) == before
+        check noTemporaryFiles(dir)
+        removeFile(path)
+      removeDir(dir)
+
+  test "test_serve_token_file_removal_leaves_a_successors_file":
+    when defined(windows):
+      skip()
+    else:
+      let dir = scratchDir("successor")
+      # The command line, on SIGTERM.
+      let path = dir / "launch.token"
+      let p = startProcess(cliBinary(),
+        args = ["--port", "0", "--app", "cat", "--token-file", path],
+        options = {poStdErrToStdOut})
+      discard p.outputStream.readLine()
+      check fileExists(path)
+      removeFile(path)
+      let successor = 'd'.repeat(2 * LaunchTokenBytes) & "\n"
+      writeFile(path, successor)
+      discard stopAndCollect(p)
+      check fileExists(path)
+      if fileExists(path):
+        check readFile(path) == successor
+      # Positive control: with nothing put in its place, the file goes.
+      let path2 = dir / "own.token"
+      let p2 = startProcess(cliBinary(),
+        args = ["--port", "0", "--app", "cat", "--token-file", path2],
+        options = {poStdErrToStdOut})
+      discard p2.outputStream.readLine()
+      check fileExists(path2)
+      discard stopAndCollect(p2)
+      check not fileExists(path2)
+      # The library: `removeLaunchTokenFile` after the published file was
+      # replaced. Run in a child process, since a process publishes once.
+      let path3 = dir / "embedded.token"
+      let child = startProcess(getAppFilename(),
+        args = ["--publish-replace-remove", path3],
+        options = {poStdErrToStdOut})
+      let output = child.outputStream.readAll()
+      check child.waitForExit(ReplyTimeoutMs) == 0
+      child.close()
+      checkpoint(output)
+      check "replaced" in output
+      check fileExists(path3)
+      if fileExists(path3):
+        check readFile(path3) == successor
       removeDir(dir)
 
   test "test_serve_page_assets_carry_integrity":
