@@ -144,16 +144,25 @@ when not defined(windows):
   proc holdIpv6Only(): (Socket, Port) =
     ## Hold a port on `[::]` with `IPV6_V6ONLY`, so the same number stays
     ## free on IPv4: the state a port is in when another process on the
-    ## host listens on it over IPv6 alone. The port is one the kernel
-    ## found free on both families, so the IPv4 side starts out free.
-    let s = newSocket(Domain.AF_INET6)
-    try:
-      setSockOptInt(getFd(s), int(toInt(IPPROTO_IPV6)), int(Ipv6V6Only), 1)
-      s.bindAddr(Port(0), "::")
-      result = (s, s.getLocalAddr()[1])
-    except CatchableError:
+    ## host listens on it over IPv6 alone. The kernel picks the port on
+    ## IPv6 only, so on a busy host the same number can already be taken
+    ## on IPv4 by someone else; such a port is let go and another drawn,
+    ## up to a bound, so the IPv4 side starts out free.
+    const Attempts = 32
+    for _ in 1 .. Attempts:
+      let s = newSocket(Domain.AF_INET6)
+      try:
+        setSockOptInt(getFd(s), int(toInt(IPPROTO_IPV6)), int(Ipv6V6Only), 1)
+        s.bindAddr(Port(0), "::")
+      except CatchableError:
+        s.close()
+        raise
+      let port = s.getLocalAddr()[1]
+      if portIsFree(port, "0.0.0.0"):
+        return (s, port)
       s.close()
-      raise
+    raise newException(OSError, "no IPv6-only port also free on IPv4 in " &
+      $Attempts & " draws")
 
   proc scriptedCandidates(ports: seq[Port]; drawn: ref int;
                           limit: int): proc (): Port =

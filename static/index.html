@@ -148,9 +148,9 @@
       const status = document.getElementById("status");
 
       /*
-       * The launch token. The bridge's command line prints (or writes to its
-       * --token-file) the page URL with the token in the fragment,
-       * `#token=<hex>`; a browser never sends the fragment to the server.
+       * The launch token. The bridge's command line prints the page URL with
+       * the token in the fragment, `#token=<hex>` (its --token-file holds
+       * only the token); a browser never sends the fragment to the server.
        * Taken from there, it is removed at once from the address bar and
        * this tab's history entry, and kept in sessionStorage (this tab
        * only) so a reload still connects. It is valid only while the bridge

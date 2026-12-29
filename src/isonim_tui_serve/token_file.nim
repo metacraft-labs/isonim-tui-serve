@@ -27,6 +27,11 @@
 ## that process ends, however it ends, and pids are reused. Anything else
 ## is refused and left as it is.
 ##
+## On POSIX systems removal goes by the file this process holds, not by its
+## name alone: the path is unlinked only while it still names that file (the
+## same device and inode as the held descriptor), so a file another launch has
+## since put at the path is left alone.
+##
 ## On Windows the same rules hold by other means. The new file belongs to
 ## this user and its access list names nobody else; a volume without access
 ## lists is refused. The server keeps it open for reading and lets others
