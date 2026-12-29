@@ -8,6 +8,10 @@ var publishedPath: cstring = nil
   ## outside the GC'd heap so a handler can read it at any moment.
 var publishedFd: cint = -1
   ## Holds the lock for the life of the process.
+var publishedDev: Dev
+var publishedIno: Ino
+  ## The device and inode of the file `publishedFd` holds, read once before
+  ## it is published, so the signal handler compares without allocating.
 
 var O_NOFOLLOW {.importc, header: "<fcntl.h>".}: cint
 var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
@@ -15,10 +19,24 @@ var LOCK_NB {.importc, header: "<sys/file.h>".}: cint
 proc flock(fd, operation: cint): cint {.importc, header: "<sys/file.h>".}
 proc c_rename(oldpath, newpath: cstring): cint {.importc: "rename", header: "<stdio.h>".}
 
-proc removeTokenFileAndExit(sig: cint) {.noconv.} =
-  # Async-signal-safe only: `unlink` and `_exit`.
-  if publishedPath != nil:
+proc unlinkIfStillPublished() =
+  ## Unlink `publishedPath` only while it names the file `publishedFd`
+  ## holds. Async-signal-safe: `open`, `fstat`, `close` and `unlink` only.
+  if publishedPath == nil or publishedFd < 0: return
+  let fd = posix.open(publishedPath,
+                      O_RDONLY or O_NOFOLLOW or O_CLOEXEC or O_NONBLOCK or
+                      O_NOCTTY)
+  if fd < 0: return
+  var st: Stat
+  let same = fstat(fd, st) == 0 and st.st_dev == publishedDev and
+             st.st_ino == publishedIno
+  discard posix.close(fd)
+  if same:
     discard posix.unlink(publishedPath)
+
+proc removeTokenFileAndExit(sig: cint) {.noconv.} =
+  # Async-signal-safe only: see `unlinkIfStillPublished`, then `_exit`.
+  unlinkIfStillPublished()
   exitnow(128 + sig)
 
 proc looksLikeTokenFile(fd: cint): bool =
@@ -105,11 +123,19 @@ proc placeTokenFile(path, temp: string) =
 proc placeAndHold(path, text: string) =
   ## Put a new file holding `text` at `path` and keep it locked.
   let (fd, temp) = newTokenFile(path, text)
+  var st: Stat
+  if fstat(fd, st) != 0:
+    let why = osErrorMsg(osLastError())
+    discard posix.unlink(temp.cstring)
+    discard posix.close(fd)
+    refuse(path, why)
   try:
     placeTokenFile(path, temp)
   except TokenFileError as e:
     discard posix.close(fd)
     raise e
+  publishedDev = st.st_dev
+  publishedIno = st.st_ino
   publishedFd = fd
   let c = cast[cstring](allocShared0(path.len + 1))
   copyMem(c, unsafeAddr path[0], path.len)
@@ -124,6 +150,4 @@ proc removeOnSignals() =
   for sig in [SIGTERM, SIGINT, SIGHUP, SIGQUIT]:
     discard sigaction(sig, action, nil)
 
-proc removePublished() =
-  if publishedPath != nil:
-    discard posix.unlink(publishedPath)
+proc removePublished() = unlinkIfStillPublished()
